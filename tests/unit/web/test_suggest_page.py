@@ -505,6 +505,8 @@ def starts_m(page: str) -> dict[str, int]:
     out = {}
     for r in body_rows(page, "replace"):
         cells = re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)
+        if len(cells) == 1:  # "No free agent can play that week."
+            continue
         out[cells[0].split("<", 1)[0].strip()] = int(cells[5].split(" of ")[1])
     return out
 
@@ -574,3 +576,30 @@ def test_next_week_after_today_has_no_today_note() -> None:
     words = text(c.get("/rosters/suggest?week=next").text)
     assert "Next week: Mon Nov 30 to Sun Dec 6" in words
     assert "today counts" not in words
+
+
+def test_replace_omits_an_add_whose_only_game_a_started_drop_removes() -> None:
+    """Sunday 8 pm ET, the week's last day: BOS-NYR has started, NJD-VGK hasn't. With a
+    started drop, an NJD free agent has no game he could play for you, so he isn't listed;
+    with a drop who hasn't started, he is."""
+    sun_7pm = datetime.fromisoformat("2026-11-30T00:00:00Z").timestamp()
+    games = (Game("BOS", "NYR", sun_7pm, 2), Game("NJD", "VGK", sun_7pm + 3 * 3600, 2))
+    c, _ = setup(SNAP, DaySource(games), sun_7pm + 3600)
+    view = build_view(SNAP, DEFAULT_CONFIG, Salaries())
+    mine = view.roster(MINE.team_key)
+
+    def skater_on(teams: set[str]) -> str:
+        return next(
+            r.player_id
+            for r in mine
+            if not r.is_goalie and not r.in_ir_slot and team_code(r.nhl_team) in teams
+        )
+
+    started_page = c.get(f"/rosters/replace?drop={skater_on({'BOS', 'NYR'})}&week=this").text
+    started = starts_m(started_page)
+    idle = starts_m(c.get(f"/rosters/replace?drop={skater_on({'EDM'})}&week=this").text)
+    late = {r.name for r in view.free_agents() if team_code(r.nhl_team) in {"NJD", "VGK"}}
+    assert late & set(idle)
+    assert all(idle[name] == 1 for name in late & set(idle))
+    assert not late & set(started)
+    assert "No free agent can play that week." in text(started_page)  # nobody else plays

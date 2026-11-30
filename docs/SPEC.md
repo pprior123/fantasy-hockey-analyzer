@@ -663,13 +663,13 @@ A season label and toggle per §5.
      only swaps where `swap_ok` holds. Week chips: **Any time** (the default,
      as before, with no schedule read), **This week**, **Next week**. With a
      week chosen, Replace lists every free agent the suggester would consider
-     (a skater at C, LW, RW or D, not out, with a game that week), at any
-     position, since Week + is position-free. **Week +** and **Starts** columns
-     price each one swapped for this drop, and rows sort by Week +. The week's
-     days start today, under the same rules as Suggest adds below; when this
-     drop's game today has started, a free agent whose only game that week is
-     today has no game he could play for you, and isn't listed. A goalie or an IR-slot
-     drop has no week chips: goalies aren't in the lineup model, and an
+     (a skater at C, LW, RW or D, not out, with a game that week he could
+     play for you), at any position, since Week + is position-free. **Week +**
+     and **Starts** columns price each one swapped for this drop, and rows sort
+     by Week +. The week's days start today, under the same rules as Suggest
+     adds below: when this drop's game today has started, a free agent whose
+     only game that week is today isn't listed. A goalie or an IR-slot drop
+     has no week chips: goalies aren't in the lineup model, and an
      IR-slot drop frees no active spot. A week that can't be priced whole
      shows a note, dashes, and the drop's positions in the TTLTST sort.
    - **Suggest adds** (`/rosters/suggest`, linked from Rosters on the owner's

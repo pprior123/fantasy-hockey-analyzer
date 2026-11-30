@@ -76,7 +76,7 @@ class Suggestion:
     drop: PlayerRow | None  # None: an open spot, nobody dropped
     gain: int  # units (TTLTST-starts x SCALE)
     starts: int  # the add's starts
-    games: int  # the add's games in the horizon
+    games: int  # the add's games he could play for you with this drop (Starts' M)
     filled: tuple[tuple[date, str], ...]  # the days and slot types he starts in
     cap_ok: bool | None  # None: the cap fit is unknown
 

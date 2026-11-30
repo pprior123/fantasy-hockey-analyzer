@@ -20,6 +20,10 @@ prices every add (``drop_week``). An exact tie in (value, starts) between the ad
 starting and not starting is settled by solving that day directly. So the gain and the
 add's starts always equal the direct re-solve's, and each filled slot is one a best lineup
 gives him (another best lineup may seat him elsewhere).
+
+The week's slots are one mapping for every day, or one mapping per day: a day can have
+fewer slots than the others (today, when started players hold theirs;
+plans/adds-play-today.md §0). Each day uses its own mapping in every solve.
 """
 
 from __future__ import annotations
@@ -159,8 +163,21 @@ def day_thresholds(players: Iterable[LineupPlayer], slots: Mapping[str, int]) ->
     return Thresholds((base.value, base.starts), without)
 
 
+Slots = Mapping[str, int] | Sequence[Mapping[str, int]]  # one for every day, or one per day
+
+
+def _per_day(slots: Slots, n_days: int) -> list[dict[str, int]]:
+    """Each day's checked slot mapping."""
+    if isinstance(slots, Mapping):
+        return [_checked(slots)] * n_days
+    if len(slots) != n_days:
+        raise ValueError(f"one slot mapping per day: {n_days} days, {len(slots)} mappings")
+    return [_checked(day) for day in slots]
+
+
 @dataclass(frozen=True)
 class _Day:
+    slots: Mapping[str, int]  # the day's starting slots
     full: int  # the day's best value with the whole roster
     rest: tuple[LineupPlayer, ...]  # the roster less the drop
     thresholds: Thresholds  # of ``rest``
@@ -172,16 +189,17 @@ class DropWeek:
     def __init__(
         self,
         days: Sequence[Iterable[LineupPlayer]],
-        slots: Mapping[str, int],
+        slots: Slots,
         drop: str | None,
     ) -> None:
-        self._slots = _checked(slots)
         self._days = []
-        for day in days:
+        per_day = _per_day(slots, len(days))  # checks one mapping per day
+        for i, day in enumerate(days):
+            day_slots = per_day[i]
             roster = list(day)
             rest = tuple(pl for pl in roster if pl.player_id != drop)
-            full = best_lineup(roster, self._slots).value
-            self._days.append(_Day(full, rest, day_thresholds(rest, self._slots)))
+            full = best_lineup(roster, day_slots).value
+            self._days.append(_Day(day_slots, full, rest, day_thresholds(rest, day_slots)))
 
     def gain(self, add: LineupPlayer, add_days: frozenset[int]) -> SwapGain:
         """The swap's gain over the days, the add's starts and the slots he fills."""
@@ -217,20 +235,19 @@ class DropWeek:
         if best > base:
             return best_slot, best[0]
         # A tie in value and starts: the id order decides, so solve the day directly.
-        lineup = best_lineup([*day.rest, add], self._slots)
+        lineup = best_lineup([*day.rest, add], day.slots)
         return lineup.assignment.get(add.player_id), lineup.value
 
 
-def drop_week(
-    days: Sequence[Iterable[LineupPlayer]], slots: Mapping[str, int], drop: str | None
-) -> DropWeek:
-    """Price one drop option (None: an open spot, nobody dropped) over the days."""
+def drop_week(days: Sequence[Iterable[LineupPlayer]], slots: Slots, drop: str | None) -> DropWeek:
+    """Price one drop option (None: an open spot, nobody dropped) over the days. ``slots``:
+    one mapping for every day, or one per day."""
     return DropWeek(days, slots, drop)
 
 
 def week_gain(
     days: Sequence[Iterable[LineupPlayer]],
-    slots: Mapping[str, int],
+    slots: Slots,
     add: LineupPlayer,
     add_days: frozenset[int],
     drop: str | None,

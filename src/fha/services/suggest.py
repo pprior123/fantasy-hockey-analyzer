@@ -2,11 +2,19 @@
 
 Three parts:
 
-- ``horizon``: the days to plan for (the rest of this matchup week from tomorrow, or next
+- ``horizon``: the days to plan for (the rest of this matchup week from today, or next
   week) and the adds left, from the snapshot and today's Eastern date. Pure.
 - ``load_week``: those days' NHL slates, through the schedule cache. The only I/O.
+- ``split_today``: today's slate split at now into the games still to play and the teams
+  whose game has started (plans/adds-play-today.md). Pure.
 - ``rank`` / ``replace_gains``: the gains, through the lineup optimizer
   (``fha.domain.lineup``). Pure.
+
+Today (league 8076's moves take effect at once): an add can play today if his game hasn't
+started. A player of mine whose game has started holds the starting slot the snapshot
+shows him in (or is out, if benched), so today has fewer slots; a swap whose drop has
+started doesn't count today (an assumption: the app can't tell whether Yahoo lets a
+started player be dropped).
 
 The value of a swap is ``Σ over the days [best lineup with the swap - best lineup now]``:
 TTLTST x the starts the add would get, minus whom he benches and what the drop loses.

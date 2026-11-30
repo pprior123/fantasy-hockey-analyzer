@@ -2938,3 +2938,58 @@ window open after a fragment fetch, and N is arbitrary. Skipping when the tab
 changed after the snapshot needs a per-tab modified time Sheets doesn't have.
 A full forced refresh, as the manual confirmation does, costs dozens of calls
 inside the 35-second send budget.
+
+## 2026-11-30 — A player added today can play today
+
+**What.** Suggest adds and Replace's week chips plan from today, not tomorrow.
+The owner (2026-11-30): "there is a mistake in a few places in the app where it
+is assumed I cannot add a player today and have him play today, in fact, I can
+in our league." League 8076's roster moves take effect at once (owner,
+2026-11-28). This supersedes the "Horizon and today" paragraph of the
+2026-11-27 weekly suggester entry, which left today out because the app didn't
+know the setting. Plan and review triage: `docs/plans/adds-play-today.md`
+(PR #34).
+
+**The horizon.** This week runs from `max(week_start, today)` to its end; next
+week from the later of its start and today. The stale-next-week rule (adds left
+unknown) is unchanged.
+
+**Started games.** A game today has started when its `start_utc` is at or
+before now. One with no start time counts as not started: the NHL feed gives
+one for every regular-season and playoff game, and dropping a real game would
+understate a whole day. Only today's slate is split.
+
+**Locked players.** Yahoo locks a player's slot when his game starts. A player
+of mine whose game has started holds the starting slot (C, LW, RW, D) the
+snapshot shows him in, so today has one fewer of that type, both now and with
+the swap; on the bench (or any other non-starting slot) he is out today. A
+started player holds his slot whatever his status, since Yahoo locks the slot,
+not the player's value. A held count never goes below zero (an older snapshot
+can show more players in a type than it has slots). Today's Gaps are the empty
+slots among those nobody holds. An add whose game has started gets no today.
+
+**The drop assumption.** Whether Yahoo lets a manager drop a player whose game
+has started is not known to the app or the owner. The app assumes it can't, the
+direction that understates: with a started drop, the add's today game isn't
+counted, and Starts' M (on both pages) leaves it out. Replace omits a free agent
+whose only game that week it removes. The owner trying such a drop in Yahoo
+would confirm or change this.
+
+**Snapshot age.** Locked slots come from the cached snapshot (up to 30 minutes
+old). A lineup move after the fetch and before the game can make today's held
+slot wrong either way; Refresh corrects it. After a failed fetch the app keeps
+serving an older snapshot, possibly from an earlier day; both pages keep
+estimating from it under the stale-data notice, since Yahoo carries a lineup
+over from day to day unless the manager changes it.
+
+**Per-day slots.** The lineup optimizer (`drop_week`, `week_gain`) takes one
+slot mapping for every day or one per day, and each day's mapping is used for
+its full value, its thresholds and its exact-tie re-solve. Splitting the week
+into two priced halves in the service was considered and rejected: `rank` and
+`replace_gains` would each have to add gains, join filled slots and shift day
+indexes.
+
+**Alternatives.** Today in full, ignoring start times (counts games already
+over); today without held slots (overstates the gain and shows false gaps);
+today only before the first game (throws away the late games, when the owner
+looks for an add).

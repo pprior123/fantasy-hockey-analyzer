@@ -2964,8 +2964,9 @@ of mine whose game has started holds the starting slot (C, LW, RW, D) the
 snapshot shows him in, so today has one fewer of that type, both now and with
 the swap; on the bench (or any other non-starting slot) he is out today. A
 started player holds his slot whatever his status, since Yahoo locks the slot,
-not the player's value. A held count never goes below zero (an older snapshot
-can show more players in a type than it has slots). Today's Gaps are the empty
+not the player's value. Today's remaining capacity of a slot type never goes
+below zero (an older snapshot can show more players in a type than it has
+slots). Today's Gaps are the empty
 slots among those nobody holds. An add whose game has started gets no today.
 
 **The drop assumption.** Whether Yahoo lets a manager drop a player whose game

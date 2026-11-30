@@ -1,7 +1,7 @@
 # Plan: a player added today can play today
 
-Status: **approved**, 2026-11-30, after quality-mgr's plan review (AT-P1: ready with changes, 5 findings, all
-accepted; triage in §4). The owner needs no review of plans.
+Status: **implemented**, 2026-11-30 (AT-1, AT-2; notes in §5). Approved 2026-11-30 after quality-mgr's plan review
+(AT-P1: ready with changes, 5 findings, all accepted; triage in §4). The owner needs no review of plans.
 
 ## The report
 
@@ -143,3 +143,19 @@ start; 0 against the started drop B) and agreed with the per-day slots choice.
 | 3 | Medium | The horizon change breaks page and service tests that phase 3 would only update later, so phase 2 can't pass its gates. | Confirmed: `test_suggest_page.py:99, 186, 265`, `test_suggest.py:499, 549`. | **Accepted.** Phases 2 and 3 regrouped: the service, the template and every test pinning the old horizon land together; docs in phase 3. The inventory lists those tests. |
 | 4 | Low | An older snapshot (after a failed fetch, `refresh.py:168-173`) can be from an earlier day, with no roster date kept. | Confirmed. | **Accepted.** §0 "An older snapshot": keep estimating under the existing stale notice; recorded in DECISIONS. |
 | 5 | Low | No test at the exact `start_utc <= now` boundary. | Confirmed: the demo page test's clock (`test_suggest_page.py:399`) is before every demo start. | **Accepted.** Phase 2: a demo page test at a scheduled start; the all-started case asserts the date stays with zero games, starts and gain. |
+
+## 5. Implementation notes
+
+AT-1 (`3fde31a`..`77ec9a4`) and AT-2. Decided while building, confirmed by team-lead:
+- A started player in a starting slot holds it whatever his status: Yahoo locks the slot, not the value.
+- Today's remaining capacity of a slot type is clamped at 0, so an older snapshot with more players in a type
+  than slots can't raise (a 500).
+- `today=` and `drop=` are keyword-only with defaults (`NOT_TODAY`, no drop), so existing callers keep their
+  meaning.
+- The Suggest page's "(today counts only games that haven't started)" comes from a route flag (`has_today`),
+  not a `Horizon` field.
+- mutmut on `fha.domain.lineup*`: 225 killed, 0 survived, 1 timeout (`_seat` mutant 22, an infinite loop,
+  hand-checked). Three equivalent survivors on a length-checked `zip` were removed by indexing instead.
+- Suggest's "1 of 1" with a started drop is pinned at rank level (no demo top-10 row pairs a started drop with a
+  later-today add); page tests pin that Suggest's Starts equal Replace's for the same pair.
+- quality-mgr's implementation review AT-R1 approved `77ec9a4` with 2 nits, both fixed in AT-2.

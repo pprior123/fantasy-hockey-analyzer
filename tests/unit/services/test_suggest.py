@@ -739,14 +739,22 @@ async def test_the_last_day_of_the_week_plans_that_one_day() -> None:
 
 
 async def test_next_week_starting_today_splits_todays_slate() -> None:
+    """Yahoo's next week begins today: its days start today, today's slate is split, and
+    the limit may not have reset as Yahoo counts it (``first <= today``, at equality). A
+    next week that began earlier is test_next_week_starts_today_when_yahoo_still_reports_
+    the_old_week."""
     view = league(
         [row("c1", "C", slot="C")],
         [fa("f", "D", team="TBL")],
-        week=("2026-11-16", "2026-11-22"),
-        next_week=("2026-11-23", "2026-11-29"),
+        week=("2026-11-20", "2026-11-26"),
+        next_week=("2026-11-27", "2026-12-03"),
     )
     plan = await plan_week(view, InMemoryRepository(), Source(), FakeClock(FRI_10PM), Week.NEXT)
-    assert plan.horizon.days == (TODAY, SAT, SUN)
+    week = tuple(TODAY + timedelta(days=i) for i in range(7))
+    assert plan.horizon.days == week
+    assert plan.horizon.adds_left is None
     assert plan.ranking is not None
     [s] = plan.ranking.rows
-    assert [d for d, _ in s.filled] == [SAT, SUN]
+    assert (s.games, s.starts) == (6, 6)  # TBL-BOS has started today
+    assert [d for d, _ in s.filled] == list(week[1:])
+    assert plan.ranking.gaps[0] == Gap(TODAY, (("LW", 1), ("D", 2)))  # c1 holds the C slot

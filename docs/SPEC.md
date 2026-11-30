@@ -682,7 +682,8 @@ A season label and toggle per §5.
        started)";
      - "Adds left: N of M", from the league's `max_weekly_adds` and the owner's
        `roster_adds`, used only when Yahoo's coverage week is the current week,
-       else "unknown"; next week shows the reset limit;
+       else "unknown"; next week shows the reset limit, unless Yahoo's next
+       week has already begun (then unknown);
      - a line that available players may be on waivers, and that a player on
        waivers can't play until his claim clears;
      - a **Gaps** table: the starting slots the best lineup leaves empty each

@@ -197,9 +197,17 @@ def test_day_thresholds_hold_the_best_with_one_fewer_slot_of_each_type() -> None
 # week_gain
 
 
+Slots = Mapping[str, int] | Sequence[Mapping[str, int]]
+
+
+def per_day(slots: Slots, n_days: int) -> list[Mapping[str, int]]:
+    """One slot mapping per day: the single mapping repeated, or the list as given."""
+    return [slots] * n_days if isinstance(slots, Mapping) else list(slots)
+
+
 def oracle(
     days: Sequence[Sequence[LineupPlayer]],
-    slots: Mapping[str, int],
+    slots: Slots,
     add: LineupPlayer,
     add_days: frozenset[int],
     drop: str | None,
@@ -208,10 +216,10 @@ def oracle(
     gain = 0
     starts = 0
     with_add = []
-    for i, day in enumerate(days):
+    for i, (day, day_slots) in enumerate(zip(days, per_day(slots, len(days)), strict=True)):
         rest = [pl for pl in day if pl.player_id != drop]
-        after = best_lineup([*rest, add] if i in add_days else rest, slots)
-        gain += after.value - best_lineup(day, slots).value
+        after = best_lineup([*rest, add] if i in add_days else rest, day_slots)
+        gain += after.value - best_lineup(day, day_slots).value
         if add.player_id in after.assignment:
             starts += 1
             with_add.append((after.value, after.starts))
@@ -220,7 +228,7 @@ def oracle(
 
 def check_against_oracle(
     days: Sequence[Sequence[LineupPlayer]],
-    slots: Mapping[str, int],
+    slots: Slots,
     add: LineupPlayer,
     add_days: frozenset[int],
     drop: str | None,
@@ -236,7 +244,8 @@ def check_against_oracle(
         assert slot in add.positions
         assert day in add_days
         rest = [pl for pl in days[day] if pl.player_id != drop]
-        reduced = {**slots, slot: slots[slot] - 1}
+        day_slots = per_day(slots, len(days))[day]
+        reduced = {**day_slots, slot: day_slots[slot] - 1}
         fewer = best_lineup(rest, reduced)
         assert (fewer.value + units(add.value), fewer.starts + 1) == best
     return result
@@ -339,15 +348,82 @@ def test_one_drop_week_prices_many_adds() -> None:
         assert week.gain(add, add_days) == week_gain(days, slots, add, add_days, "d1")
 
 
+# Per-day slots: today can have fewer slots than the other days (its started players
+# hold theirs; plans/adds-play-today.md §0 "Per-day slots").
+
+
+def test_a_day_with_fewer_slots_prices_the_add_against_that_days_slots() -> None:
+    day = [p("c1", "C", 0.6)]
+    days = [day, day]
+    slots = [{"C": 1, "D": 1}, {"C": 1, "D": 0}]  # D held on day 1
+    result = check_against_oracle(days, slots, p("d", "D", 0.4), frozenset({0, 1}), None)
+    assert (result.gain, result.starts, result.filled) == (units(0.4), 1, ((0, "D"),))
+
+
+def test_a_day_with_fewer_slots_counts_its_full_value_with_its_own_slots() -> None:
+    """The drop's loss on a day is measured against that day's slots."""
+    day = [p("c1", "C", 0.6), p("c2", "C", 0.3)]
+    days = [day, day]
+    slots = [{"C": 2}, {"C": 1}]  # c2 starts on day 0 only
+    result = check_against_oracle(days, slots, p("w", "LW", 0.9), frozenset(), "c2")
+    assert result.gain == -units(0.3)
+
+
+def test_the_mixed_capacity_tie_re_solves_with_the_days_own_slots() -> None:
+    """AT-P1 #2: an equal-valued incumbent whose id sorts first keeps today's one free C
+    slot; the add starts tomorrow, when there are two."""
+    days = [[p("m", "C", 0.5)], [p("m", "C", 0.5)]]
+    slots = [{"C": 1}, {"C": 2}]
+    result = check_against_oracle(days, slots, p("z", "C", 0.5), frozenset({0, 1}), None)
+    assert (result.gain, result.starts, result.filled) == (units(0.5), 1, ((1, "C"),))
+    reverse = check_against_oracle(days, slots[::-1], p("z", "C", 0.5), frozenset({0, 1}), None)
+    assert (reverse.gain, reverse.starts, reverse.filled) == (units(0.5), 1, ((0, "C"),))
+
+
+def test_the_slot_tie_order_follows_each_days_mapping() -> None:
+    days: list[list[LineupPlayer]] = [[], []]
+    add = p("x", "C/LW", 0.5)
+    slots = [{"LW": 1, "C": 1}, {"C": 1, "LW": 1}]
+    result = week_gain(days, slots, add, frozenset({0, 1}), None)
+    assert result.filled == ((0, "LW"), (1, "C"))
+
+
+def test_the_single_mapping_is_every_days_mapping() -> None:
+    slots = {"C": 1, "D": 1}
+    days = [[p("c1", "C", 0.6), p("d1", "D", 0.2)], [p("c1", "C", 0.6)]]
+    add = p("d2", "C/D", 0.5)
+    assert week_gain(days, slots, add, frozenset({0, 1}), "d1") == week_gain(
+        days, [slots, slots], add, frozenset({0, 1}), "d1"
+    )
+
+
+@pytest.mark.parametrize("count", [0, 1, 3], ids=["none", "too-few", "too-many"])
+def test_a_per_day_list_of_the_wrong_length_is_refused(count: int) -> None:
+    days: list[list[LineupPlayer]] = [[], []]
+    with pytest.raises(ValueError, match="one slot mapping per day"):
+        drop_week(days, [{"C": 1}] * count, None)
+
+
+def test_a_bad_count_on_one_day_is_refused() -> None:
+    with pytest.raises(ValueError, match="slot count"):
+        drop_week([[], []], [{"C": 1}, {"C": -1}], None)
+
+
 @st.composite
 def weeks(
     draw: st.DrawFn,
-) -> tuple[list[list[LineupPlayer]], dict[str, int], LineupPlayer, frozenset[int], str | None]:
-    roster, slots = draw(instances(max_players=5))
+) -> tuple[list[list[LineupPlayer]], Slots, LineupPlayer, frozenset[int], str | None]:
+    roster, week_slots = draw(instances(max_players=5))
     n_days = draw(st.integers(1, 3))
     days = [
         [pl for pl in roster if draw(st.booleans())] for _ in range(n_days)
     ]  # who has a game each day
+    slots: Slots = week_slots
+    if draw(st.booleans()):  # per day: some slots held on some days (today's locked players)
+        slots = [
+            {s: draw(st.integers(0, count)) for s, count in week_slots.items()}
+            for _ in range(n_days)
+        ]
     add = LineupPlayer(
         draw(st.sampled_from(["a", "p02x", "zz"])),  # sorts before, among, after the roster
         frozenset(draw(st.lists(st.sampled_from(SLOT_TYPES), min_size=1, max_size=3))),
@@ -362,6 +438,6 @@ def weeks(
 @DETERMINISTIC
 @given(weeks())
 def test_week_gain_matches_the_direct_re_solve(
-    week: tuple[list[list[LineupPlayer]], dict[str, int], LineupPlayer, frozenset[int], str | None],
+    week: tuple[list[list[LineupPlayer]], Slots, LineupPlayer, frozenset[int], str | None],
 ) -> None:
     check_against_oracle(*week)

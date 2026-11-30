@@ -663,24 +663,34 @@ A season label and toggle per §5.
      only swaps where `swap_ok` holds. Week chips: **Any time** (the default,
      as before, with no schedule read), **This week**, **Next week**. With a
      week chosen, Replace lists every free agent the suggester would consider
-     (a skater at C, LW, RW or D, not out, with a game that week), at any
-     position, since Week + is position-free. **Week +** and **Starts** columns
-     price each one swapped for this drop, and rows sort by Week +. A goalie or an IR-slot
-     drop has no week chips: goalies aren't in the lineup model, and an
+     (a skater at C, LW, RW or D, not out, with a game that week he could
+     play for you), at any position, since Week + is position-free. **Week +**
+     and **Starts** columns price each one swapped for this drop, and rows sort
+     by Week +. The week's days start today, under the same rules as Suggest
+     adds below: when this drop's game today has started, a free agent whose
+     only game that week is today isn't listed. A goalie or an IR-slot drop
+     has no week chips: goalies aren't in the lineup model, and an
      IR-slot drop frees no active spot. A week that can't be priced whole
      shows a note, dashes, and the drop's positions in the TTLTST sort.
    - **Suggest adds** (`/rosters/suggest`, linked from Rosters on the owner's
      team; `week=this` by default, or `next`). The page shows:
-     - the days planned for: from tomorrow to the week's end (today's lineup is
-       set), or next week from the later of its start and tomorrow;
+     - the days planned for: from today to the week's end, or next week from
+       the later of its start and today. Today counts only the games that
+       haven't started; a player of mine whose game has started keeps his slot
+       (or his bench spot) for today, and a swap whose drop has started doesn't
+       count today. Today's line says "(today counts only games that haven't
+       started)";
      - "Adds left: N of M", from the league's `max_weekly_adds` and the owner's
        `roster_adds`, used only when Yahoo's coverage week is the current week,
-       else "unknown"; next week shows the reset limit;
-     - a line that available players may be on waivers;
+       else "unknown"; next week shows the reset limit, unless Yahoo's next
+       week has already begun (then unknown);
+     - a line that available players may be on waivers, and that a player on
+       waivers can't play until his claim clears;
      - a **Gaps** table: the starting slots the best lineup leaves empty each
-       day;
+       day (today: among the slots no started player holds);
      - the **top 10 adds**. Each shows its best drop (or "open spot" when the
-       roster has room), Week +, Starts ("3 of 4"), Fills ("Sat C, Mon D"),
+       roster has room), Week +, Starts ("3 of 4": M is the add's game days
+       he could play for you with that drop), Fills ("Sat C, Mon D"),
        the drop's status badge, a mark when the cap fit is unknown, and a
        Replace link for that drop and week.
 

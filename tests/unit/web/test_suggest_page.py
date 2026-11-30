@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime, time
 from html import unescape
 from urllib.parse import parse_qs, urlsplit
 
@@ -18,6 +20,7 @@ from fha.domain.engine import DEFAULT_CONFIG
 from fha.domain.schedule import Game
 from fha.services.league_view import Salaries, Season, build_view
 from fha.services.refresh import RefreshService
+from fha.services.schedule import team_code
 from fha.sources.nhl.schedule import ScheduleError
 from fha.sources.yahoo.demo import demo_snapshot, demo_this_week
 from fha.sources.yahoo.fake import FakeYahooSource
@@ -96,16 +99,20 @@ def test_this_week_lists_the_horizon_adds_left_gaps_and_ten_adds() -> None:
     c, source = setup()
     page = c.get("/rosters/suggest").text
     words = text(page)
-    assert "This week: Sat Nov 28 to Sun Nov 29" in words
+    assert (
+        "This week: Fri Nov 27 to Sun Nov 29 (today counts only games that haven't started)"
+        in words
+    )
     assert "Adds left: 3 of 5" in words
     assert "may be on waivers" in words
-    assert len(body_rows(page, "gaps")) == 2
+    assert "a player on waivers can't play until his claim clears" in words
+    assert len(body_rows(page, "gaps")) == 3
     rows = body_rows(page, "suggest")
     assert len(rows) == 10
     gains = [float(re.search(r'class="num good">\+([\d.]+)<', r)[1]) for r in rows]  # type: ignore[index]
     assert gains == sorted(gains, reverse=True)
     assert all(g >= 0.01 for g in gains)
-    assert sorted(source.calls) == [SAT, SUN]
+    assert sorted(source.calls) == [TODAY, SAT, SUN]
 
 
 def test_next_week_covers_its_seven_days_with_the_limit_reset() -> None:
@@ -180,8 +187,8 @@ def test_the_drop_shows_his_status_badge() -> None:
 
 
 def test_no_days_left_links_to_next_week() -> None:
-    sunday = datetime.fromisoformat("2026-11-29T15:00:00Z").timestamp()
-    c, source = setup(now=sunday)
+    monday = datetime.fromisoformat("2026-11-30T15:00:00Z").timestamp()  # past the week's end
+    c, source = setup(now=monday)
     page = c.get("/rosters/suggest").text
     assert "No days left this week." in page
     assert 'href="/rosters/suggest?week=next">Plan next week</a>' in page
@@ -261,8 +268,8 @@ def test_replace_with_a_week_adds_week_plus_and_starts_and_sorts_by_them() -> No
     gains = [float(c[4]) for c in cells]  # Name, Pos, TTLTST, ΔTTLTST, Week +, Starts
     assert gains == sorted(gains, reverse=True)
     assert len(set(gains)) > 1
-    assert all(re.fullmatch(r"\d of [0-2]", c[5]) for c in cells)
-    assert sorted(set(source.calls)) == [SAT, SUN]
+    assert all(re.fullmatch(r"\d of [0-3]", c[5]) for c in cells)
+    assert sorted(set(source.calls)) == [TODAY, SAT, SUN]
     header = table(page, "replace").split("</thead>", 1)[0]
     assert len(re.findall(r"<th\b", header)) == 4 + 2 + 2  # with AAV and Room after
     plain = c.get(f"/rosters/replace?drop={drop}").text
@@ -337,7 +344,7 @@ def test_an_unpriceable_week_on_replace_shows_dashes_and_the_default_sort(case: 
         if case == "unknown"
         else SNAP
     )
-    now = datetime.fromisoformat("2026-11-29T15:00:00Z").timestamp() if case == "no-days" else NOW
+    now = datetime.fromisoformat("2026-11-30T15:00:00Z").timestamp() if case == "no-days" else NOW
     c, _ = setup(snap, source, now)
     drop = my_skater()
     plain = c.get(f"/rosters/replace?drop={drop}").text
@@ -374,7 +381,10 @@ def test_next_week_adds_are_unknown_while_yahoo_reports_the_old_week() -> None:
     )
     c, _ = setup(old)
     words = text(c.get("/rosters/suggest?week=next").text)
-    assert "Next week: Sat Nov 28 to Sun Nov 29" in words
+    assert (
+        "Next week: Fri Nov 27 to Sun Nov 29 (today counts only games that haven't started)"
+        in words
+    )
     assert "Adds next week: unknown" in words
 
 
@@ -408,7 +418,7 @@ def test_the_demo_suggests_adds_without_an_nhl_call(monkeypatch: pytest.MonkeyPa
         c = logged_in(make_app(svc))
         page = c.get("/rosters/suggest").text
         words = text(page)
-        assert "This week: Wed Nov 25 to Sun Nov 29" in words
+        assert "This week: Tue Nov 24 to Sun Nov 29" in words
         assert "Adds left: 3 of 5" in words
         assert body_rows(page, "suggest")
         assert body_rows(c.get("/rosters/suggest?week=next").text, "suggest")
@@ -446,3 +456,150 @@ def test_a_priced_week_with_no_candidate_says_nobody_can_play() -> None:
     page = c.get(f"/rosters/replace?drop={my_skater()}&week=this").text
     assert "No free agent can play that week." in page
     assert "No free agents at" not in page
+
+
+# Today (plans/adds-play-today.md): today counts only the games that haven't started.
+
+TUE = date(2026, 11, 24)
+TUE_FIRST = datetime.combine(TUE, time(23), UTC).timestamp()  # the demo's 23:00 UTC game
+TUE_SECOND = TUE_FIRST + 1800  # the demo's second game, 30 min later
+STARTED_AT_SECOND = {"TBL", "BOS", "NYR", "TOR"}  # nhl/demo.py's Tuesday slate
+
+
+@contextmanager
+def demo_at(monkeypatch: pytest.MonkeyPatch, now: float) -> Iterator[tuple[TestClient, FakeClock]]:
+    clock = FakeClock(now)
+    monkeypatch.setattr(context, "SystemClock", lambda: clock)
+
+    def no_http(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("The demo should never fetch the NHL schedule")
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(no_http))
+    try:
+        yield logged_in(make_app(context.demo_services(ENV, http, SETTINGS))), clock
+    finally:
+        asyncio.run(http.aclose())
+
+
+DEMO_VIEW = build_view(demo_this_week(demo_snapshot(), TUE), DEFAULT_CONFIG, Salaries())
+
+
+def team_of(name: str) -> str:
+    return team_code(next(r.nhl_team for r in DEMO_VIEW.rows if r.name == name))
+
+
+def my_demo_skater(started: bool) -> str:
+    mine = DEMO_VIEW.my_team
+    assert mine is not None
+    return next(
+        r.player_id
+        for r in DEMO_VIEW.roster(mine.team_key)
+        if not r.is_goalie
+        and not r.in_ir_slot
+        and (team_code(r.nhl_team) in STARTED_AT_SECOND) == started
+    )
+
+
+def starts_m(page: str) -> dict[str, int]:
+    """Replace's free agent -> the M of his "Starts N of M"."""
+    out = {}
+    for r in body_rows(page, "replace"):
+        cells = re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)
+        if len(cells) == 1:  # "No free agent can play that week."
+            continue
+        out[cells[0].split("<", 1)[0].strip()] = int(cells[5].split(" of ")[1])
+    return out
+
+
+def test_the_demo_at_a_scheduled_start_leaves_that_game_out_and_counts_later_ones(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AT-P1 #5: a game whose start time equals now has started; a later one still counts."""
+    drop = my_demo_skater(started=False)
+    with demo_at(monkeypatch, TUE_SECOND - 1) as (c, clock):
+        before = starts_m(c.get(f"/rosters/replace?drop={drop}&week=this").text)
+        clock.t = TUE_SECOND
+        page = c.get(f"/rosters/replace?drop={drop}&week=this").text
+        at = starts_m(page)
+        words = text(c.get("/rosters/suggest").text)
+    assert (
+        "This week: Tue Nov 24 to Sun Nov 29 (today counts only games that haven't started)"
+        in words
+    )
+    assert "Week + over Tue Nov 24 to Sun Nov 29" in text(page)
+    by_team = {name: team_of(name) for name in at}
+    second = [n for n, t in by_team.items() if t in {"NYR", "TOR"}]
+    later = [n for n, t in by_team.items() if t in {"EDM", "LAK"}]
+    assert second
+    assert later
+    for name in second:
+        assert at[name] == before[name] - 1
+    for name in later:
+        assert at[name] == before[name]
+
+
+def test_suggest_and_replace_agree_on_the_same_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    with demo_at(monkeypatch, TUE_SECOND) as (c, _):
+        rows = body_rows(c.get("/rosters/suggest").text, "suggest")
+        assert rows
+        compared = 0
+        for r in rows:
+            cells = re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)
+            link = re.search(r'href="(/rosters/replace[^"]*)"', r)
+            if link is None:  # an open spot: no Replace page
+                continue
+            add = cells[0].split("<", 1)[0].strip()
+            for other in body_rows(c.get(unescape(link[1])).text, "replace"):
+                theirs = re.findall(r"<td[^>]*>(.*?)</td>", other, re.S)
+                if theirs[0].split("<", 1)[0].strip() == add:
+                    assert (theirs[4], theirs[5]) == (cells[5], cells[6])  # Week +, Starts
+                    compared += 1
+        assert compared == len(rows)
+
+
+def test_a_started_drop_leaves_today_out_of_every_adds_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with demo_at(monkeypatch, TUE_SECOND) as (c, _):
+        late = starts_m(c.get(f"/rosters/replace?drop={my_demo_skater(False)}&week=this").text)
+        started = starts_m(c.get(f"/rosters/replace?drop={my_demo_skater(True)}&week=this").text)
+    plays_today = [n for n in late if team_of(n) in {"EDM", "LAK"}]
+    assert plays_today
+    for name in plays_today:
+        assert started[name] == late[name] - 1
+    for name in set(late) - set(plays_today):
+        assert started[name] == late[name]
+
+
+def test_next_week_after_today_has_no_today_note() -> None:
+    c, _ = setup()
+    words = text(c.get("/rosters/suggest?week=next").text)
+    assert "Next week: Mon Nov 30 to Sun Dec 6" in words
+    assert "today counts" not in words
+
+
+def test_replace_omits_an_add_whose_only_game_a_started_drop_removes() -> None:
+    """Sunday 8 pm ET, the week's last day: BOS-NYR has started, NJD-VGK hasn't. With a
+    started drop, an NJD free agent has no game he could play for you, so he isn't listed;
+    with a drop who hasn't started, he is."""
+    sun_7pm = datetime.fromisoformat("2026-11-30T00:00:00Z").timestamp()
+    games = (Game("BOS", "NYR", sun_7pm, 2), Game("NJD", "VGK", sun_7pm + 3 * 3600, 2))
+    c, _ = setup(SNAP, DaySource(games), sun_7pm + 3600)
+    view = build_view(SNAP, DEFAULT_CONFIG, Salaries())
+    mine = view.roster(MINE.team_key)
+
+    def skater_on(teams: set[str]) -> str:
+        return next(
+            r.player_id
+            for r in mine
+            if not r.is_goalie and not r.in_ir_slot and team_code(r.nhl_team) in teams
+        )
+
+    started_page = c.get(f"/rosters/replace?drop={skater_on({'BOS', 'NYR'})}&week=this").text
+    started = starts_m(started_page)
+    idle = starts_m(c.get(f"/rosters/replace?drop={skater_on({'EDM'})}&week=this").text)
+    late = {r.name for r in view.free_agents() if team_code(r.nhl_team) in {"NJD", "VGK"}}
+    assert late & set(idle)
+    assert all(idle[name] == 1 for name in late & set(idle))
+    assert not late & set(started)
+    assert "No free agent can play that week." in text(started_page)  # nobody else plays

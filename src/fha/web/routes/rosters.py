@@ -6,9 +6,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse
 
 from fha.domain.lineup import SwapGain
-from fha.services.league_view import LeagueView
+from fha.services.league_view import LeagueView, PlayerRow
 from fha.services.schedule import eastern_date, nights
 from fha.services.suggest import (
+    NOT_TODAY,
+    Today,
     Week,
     WeekPlan,
     add_candidates,
@@ -17,6 +19,7 @@ from fha.services.suggest import (
     load_week,
     plan_week,
     replace_gains,
+    split_today,
 )
 from fha.services.teams import discrepancy_flags, replace_view, summarize
 from fha.web.app import render, services
@@ -115,6 +118,7 @@ async def suggest(request: Request) -> HTMLResponse:
         params=params,
         plan=plan,
         week=week.value,
+        has_today=eastern_date(svc.clock) in plan.horizon.days,
         here=_here(request),
     )
 
@@ -137,7 +141,7 @@ async def replace(request: Request) -> HTMLResponse:
     drop = view.by_id.get(params.get("drop") or "")
     # Goalies aren't in the lineup model, and an IR-slot drop frees no active spot.
     can_plan = drop is not None and not drop.is_goalie and not drop.in_ir_slot
-    priced = await _replace_week(request, view, week) if drop and can_plan and week else None
+    priced = await _replace_week(request, view, week, drop) if drop and can_plan and week else None
     # A week priced whole lists every add candidate (Week + is position-free);
     # otherwise the free agents at the drop's positions, as without a week.
     only = set(priced[1]) if priced is not None and priced[1] is not None else None
@@ -151,8 +155,9 @@ async def replace(request: Request) -> HTMLResponse:
     game_totals: dict[str, int] = {}
     if priced is not None and priced[1] is not None:
         fas = [r.player for r in rows]
-        gains = replace_gains(view, swap.drop, fas, priced[2])
-        game_totals = {fa.player_id: games(fa, priced[2]) for fa in fas}
+        playing, today = priced[2], priced[3]
+        gains = replace_gains(view, swap.drop, fas, playing, today=today)
+        game_totals = {fa.player_id: games(fa, playing, today=today, drop=swap.drop) for fa in fas}
         rows = tuple(
             sorted(
                 rows,
@@ -190,18 +195,20 @@ async def replace(request: Request) -> HTMLResponse:
 
 
 async def _replace_week(
-    request: Request, view: LeagueView, week: Week
-) -> tuple[WeekPlan, list[str] | None, list[frozenset[str]]]:
-    """The week's plan, the ids of its add candidates and each day's playing teams; the ids
-    are None when the week can't be priced whole (unknown, no days left, a missing day)."""
+    request: Request, view: LeagueView, week: Week, drop: PlayerRow
+) -> tuple[WeekPlan, list[str] | None, list[frozenset[str]], Today]:
+    """The week's plan, the ids of its add candidates for ``drop``, each day's teams with a
+    game still to play and today's started teams; the ids are None when the week can't be
+    priced whole (unknown, no days left, a missing day)."""
     svc = services(request)
-    plan = horizon(view.snapshot, eastern_date(svc.clock), week)
+    today = eastern_date(svc.clock)
+    plan = horizon(view.snapshot, today, week)
     if not plan.known or not plan.days:
-        return WeekPlan(plan, (), (), None), None, []
+        return WeekPlan(plan, (), (), None), None, [], NOT_TODAY
     loaded = await load_week(svc.repo, svc.schedule_source, svc.clock, plan.days)
     missing = tuple(s.date for s in loaded if s.state == "unavailable")
     if missing:
-        return WeekPlan(plan, loaded, missing, None), None, []
-    playing = [frozenset(s.games) for s in loaded]
-    ids = [fa.player_id for fa in add_candidates(view, playing)]
-    return WeekPlan(plan, loaded, (), None), ids, playing
+        return WeekPlan(plan, loaded, missing, None), None, [], NOT_TODAY
+    playing, started = split_today(plan.days, loaded, today, svc.clock.now())
+    ids = [fa.player_id for fa in add_candidates(view, playing, today=started, drop=drop)]
+    return WeekPlan(plan, loaded, (), None), ids, playing, started

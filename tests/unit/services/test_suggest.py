@@ -10,14 +10,16 @@ import pytest
 
 from fha.domain.cap import cap_room, fits, swap_ok
 from fha.domain.engine import DEFAULT_CONFIG, Rating
-from fha.domain.lineup import LineupPlayer, best_lineup, units
-from fha.domain.schedule import Game
+from fha.domain.lineup import LineupPlayer, SwapGain, best_lineup, units
+from fha.domain.schedule import Game, tonight_games
 from fha.services.league_view import LeagueView, PlayerRow, Salaries, Season, TeamInfo, build_view
-from fha.services.schedule import COLLECTION, team_code
+from fha.services.schedule import COLLECTION, Tonight, team_code
 from fha.services.suggest import (
     MIN_GAIN,
+    NOT_TODAY,
     Gap,
     Ranking,
+    Today,
     Week,
     add_candidates,
     drop_options,
@@ -27,6 +29,7 @@ from fha.services.suggest import (
     plan_week,
     rank,
     replace_gains,
+    split_today,
     starting_slots,
 )
 from fha.services.teams import drop_cap_hit, replace_view
@@ -127,14 +130,14 @@ def league(
 # The horizon
 
 
-def test_this_week_runs_from_tomorrow_to_the_week_end() -> None:
+def test_this_week_runs_from_today_to_the_week_end() -> None:
     h = horizon(league([]).snapshot, TODAY, Week.THIS)
-    assert (h.days, h.known, h.has_next) == ((SAT, SUN), True, True)
+    assert (h.days, h.known, h.has_next) == ((TODAY, SAT, SUN), True, True)
     assert (h.max_adds, h.adds_left) == (5, 3)
 
 
-def test_the_last_day_of_the_week_leaves_no_days() -> None:
-    assert horizon(league([]).snapshot, SUN, Week.THIS).days == ()
+def test_the_last_day_of_the_week_is_one_day_and_after_it_there_are_none() -> None:
+    assert horizon(league([]).snapshot, SUN, Week.THIS).days == (SUN,)
     assert horizon(league([]).snapshot, date(2026, 11, 30), Week.THIS).days == ()
 
 
@@ -144,10 +147,10 @@ def test_next_week_is_its_whole_week_with_the_limit_reset() -> None:
     assert h.adds_left == 5
 
 
-def test_next_week_starts_tomorrow_when_yahoo_still_reports_the_old_week() -> None:
+def test_next_week_starts_today_when_yahoo_still_reports_the_old_week() -> None:
     view = league([], week=("2026-11-16", "2026-11-22"), next_week=("2026-11-23", "2026-11-29"))
     h = horizon(view.snapshot, TODAY, Week.NEXT)
-    assert h.days == (SAT, SUN)
+    assert h.days == (TODAY, SAT, SUN)
     assert h.adds_left is None  # the limit may not have reset as Yahoo counts it
 
 
@@ -496,7 +499,7 @@ async def test_any_unavailable_day_blocks_the_ranking_and_names_the_days() -> No
     plan = await plan_week(view, repo, Partial(), clock, Week.THIS)
     assert plan.missing == (SUN,)
     assert plan.ranking is None
-    assert [s.date for s in plan.slates] == [SAT, SUN]
+    assert [s.date for s in plan.slates] == [TODAY, SAT, SUN]
 
 
 async def test_stale_days_are_used_and_reported() -> None:
@@ -510,7 +513,7 @@ async def test_stale_days_are_used_and_reported() -> None:
     clock.t += 7 * 3600
     source.fail = True
     again = await plan_week(view, repo, source, clock, Week.THIS)
-    assert [s.date for s in again.stale] == [SAT, SUN]
+    assert [s.date for s in again.stale] == [TODAY, SAT, SUN]
     assert again.ranking == first.ranking
     assert await repo.get(COLLECTION, SAT.isoformat()) is not None
 
@@ -529,8 +532,9 @@ async def test_no_adds_left_keeps_the_gaps_but_lists_no_suggestions() -> None:
 
 async def test_no_days_left_or_an_unknown_week_reads_no_schedule() -> None:
     source = Source()
-    sunday = FakeClock(datetime.fromisoformat("2026-11-29T15:00:00Z").timestamp())
-    plan = await plan_week(league([]), InMemoryRepository(), source, sunday, Week.THIS)
+    # Monday: past the week's end (Yahoo still reports the week that ended Sunday).
+    monday = FakeClock(datetime.fromisoformat("2026-11-30T15:00:00Z").timestamp())
+    plan = await plan_week(league([]), InMemoryRepository(), source, monday, Week.THIS)
     assert (plan.horizon.days, plan.ranking) == ((), None)
     unknown = await plan_week(
         league([], week=(None, None)), InMemoryRepository(), source, FakeClock(NOW), Week.THIS
@@ -543,10 +547,10 @@ async def test_the_horizon_follows_the_eastern_date_across_midnight() -> None:
     late = FakeClock(datetime.fromisoformat("2026-11-28T04:59:00Z").timestamp())  # Fri 23:59 ET
     source = Source()
     plan = await plan_week(league([]), InMemoryRepository(), source, late, Week.THIS)
-    assert plan.horizon.days == (SAT, SUN)
+    assert plan.horizon.days == (TODAY, SAT, SUN)
     late.t += 60  # Saturday in the East
     plan = await plan_week(league([]), InMemoryRepository(), source, late, Week.THIS)
-    assert plan.horizon.days == (SUN,)
+    assert plan.horizon.days == (SAT, SUN)
 
 
 def test_without_my_team_there_is_nothing_to_suggest() -> None:
@@ -580,3 +584,169 @@ def test_add_candidates_are_startable_skaters_with_a_game_at_any_position() -> N
     view = league([row("c1", "C", slot="C")], fas)
     found = [r.player_id for r in add_candidates(view, playing({"BOS"}, {"NYR"}))]
     assert sorted(found) == ["c", "d", "dtd"]
+
+
+# Today (plans/adds-play-today.md §0): today counts only games that haven't started; my
+# started players hold their slot (or are out, if benched); a started drop can't be
+# swapped today.
+
+FRI_7PM = datetime.fromisoformat("2026-11-28T00:00:00Z").timestamp()  # Fri 19:00 ET
+FRI_10PM = FRI_7PM + 3 * 3600
+
+
+def slate(day: date, *games: Game) -> Tonight:
+    return Tonight(day, tonight_games(games), "fresh")
+
+
+def test_split_today_before_the_first_game_keeps_the_whole_slate() -> None:
+    loaded = [slate(TODAY, Game("TBL", "BOS", FRI_7PM, 2)), slate(SAT, Game("NYR", "TOR", 0, 2))]
+    playing_, today = split_today((TODAY, SAT), loaded, TODAY, NOW)
+    assert playing_ == [frozenset({"TBL", "BOS"}), frozenset({"NYR", "TOR"})]
+    assert today == Today(0, frozenset())
+
+
+def test_split_today_at_the_start_time_counts_the_game_as_started() -> None:
+    games_ = (
+        Game("TBL", "BOS", FRI_7PM, 2),
+        Game("NYR", "TOR", FRI_7PM + 1, 2),
+        Game("EDM", "LAK", None, 2),  # no start time: not started
+    )
+    # Later days are whole, even with start times before now.
+    loaded = [slate(SAT, Game("CHI", "DAL", 0, 2)), slate(TODAY, *games_)]
+    playing_, today = split_today((SAT, TODAY), loaded, TODAY, FRI_7PM)
+    assert playing_ == [frozenset({"CHI", "DAL"}), frozenset({"NYR", "TOR", "EDM", "LAK"})]
+    assert today == Today(1, frozenset({"TBL", "BOS"}))
+
+
+def test_split_today_leaves_a_horizon_without_today_whole() -> None:
+    loaded = [slate(SAT, Game("TBL", "BOS", 0, 2))]
+    playing_, today = split_today((SAT,), loaded, TODAY, FRI_10PM)
+    assert (playing_, today) == ([frozenset({"TBL", "BOS"})], NOT_TODAY)
+    assert not today.has_started(fa("f", team="BOS"))
+
+
+WORKED_SLOTS = (
+    RosterSlot("C", 2, True),
+    RosterSlot("LW", 2, True),
+    RosterSlot("RW", 2, True),
+    RosterSlot("D", 4, True),
+    RosterSlot("BN", 4, False),
+)
+
+
+def worked_example() -> LeagueView:
+    """Monday 8:00 pm ET: the 7:00 games (BOS) have started, the 10:00 games (NYR) haven't."""
+    mine = [
+        row("a", "C", "BOS", 0.50, slot="C"),  # started: holds a C slot
+        row("b", "C", "BOS", 0.40, slot="BN"),  # started on the bench: out today
+        row("d", "C/LW", "NYR", 0.30, slot="BN"),
+    ]
+    fas = [fa("x", "C", "NYR", 0.60), fa("y", "C", "BOS", 0.70)]
+    return league(mine, fas, slots=WORKED_SLOTS)
+
+
+WORKED_TODAY = Today(0, frozenset({"BOS"}))
+
+
+def test_the_worked_example_holds_the_started_players_slot_and_prices_the_late_add() -> None:
+    view = worked_example()
+    result = rank(view, (TODAY,), playing({"NYR"}), today=WORKED_TODAY)
+    assert [(s.add.player_id, s.drop) for s in result.rows] == [("x", None)]
+    x = result.rows[0]
+    assert (x.gain, x.starts, x.games, x.filled) == (units(0.60), 1, 1, ((TODAY, "C"),))
+    # a's C slot is held, so no C slot is shown open; d takes the one left.
+    assert result.gaps == (Gap(TODAY, (("LW", 2), ("RW", 2), ("D", 4))),)
+
+
+def test_an_add_whose_game_has_started_gets_no_today() -> None:
+    view = worked_example()
+    assert games(view.by_id["y"], playing({"NYR"}), today=WORKED_TODAY) == 0
+    assert [r.player_id for r in add_candidates(view, playing({"NYR"}), today=WORKED_TODAY)] == [
+        "x"
+    ]
+
+
+def test_a_started_drop_removes_today_from_the_adds_days() -> None:
+    view = worked_example()
+    b, d, x = view.by_id["b"], view.by_id["d"], view.by_id["x"]
+    days = playing({"NYR"}, {"NYR"})  # today and tomorrow
+    gains = replace_gains(view, b, [x], days, today=WORKED_TODAY)
+    # Tomorrow only (BOS has no game then, so dropping b costs nothing).
+    assert gains["x"] == SwapGain(units(0.60), 1, ((1, "C"),))
+    assert games(x, days, today=WORKED_TODAY, drop=b) == 1
+    assert games(x, days, today=WORKED_TODAY, drop=d) == 2
+    assert games(x, days, today=WORKED_TODAY) == 2
+    # Today only: the started drop leaves him no game to play for you, so he isn't listed.
+    only_today = playing({"NYR"})
+    assert add_candidates(view, only_today, today=WORKED_TODAY, drop=b) == []
+    assert add_candidates(view, only_today, today=WORKED_TODAY, drop=d) == [x]
+    assert replace_gains(view, b, [x], only_today, today=WORKED_TODAY)["x"] == SwapGain(0, 0, ())
+
+
+def test_suggest_shows_the_started_drops_games_as_starts_m() -> None:
+    """With the started drop the only option, an add with games today and tomorrow reads
+    "1 of 1", not "1 of 2"."""
+    slots = (RosterSlot("C", 1, True), RosterSlot("LW", 1, True))
+    mine = [row("a", "C", "NYR", 0.5, slot="C"), row("b", "LW", "BOS", 0.1, slot="LW")]
+    view = league(mine, [fa("x", "LW", "NYR", 0.6)], slots=slots)
+    result = rank(view, (TODAY, SAT), playing({"NYR"}, {"NYR"}), today=WORKED_TODAY)
+    [s] = result.rows
+    assert s.drop == view.by_id["b"]
+    assert (s.gain, s.starts, s.games, s.filled) == (units(0.6), 1, 1, ((SAT, "LW"),))
+    # b holds today's LW slot; tomorrow BOS has no game, so LW is open.
+    assert result.gaps == (Gap(TODAY, ()), Gap(SAT, (("LW", 1),)))
+
+
+def test_a_held_slot_never_goes_below_zero() -> None:
+    """An older snapshot can show more players in a slot type than it has slots."""
+    mine = [row("a", "C", "BOS", 0.5, slot="C"), row("b", "C", "BOS", 0.4, slot="C")]
+    view = league(mine, [fa("x", "D", "NYR", 0.6)])  # SLOTS: one C
+    result = rank(view, (TODAY,), playing({"NYR"}), today=WORKED_TODAY)
+    assert result.gaps == (Gap(TODAY, (("LW", 1), ("D", 2))),)
+    assert [s.add.player_id for s in result.rows] == ["x"]
+
+
+async def test_when_every_game_today_has_started_today_stays_with_nothing_in_it() -> None:
+    view = league([row("c1", "C", slot="C")], [fa("f", "D", team="TBL")])
+    plan = await plan_week(view, InMemoryRepository(), Source(), FakeClock(FRI_10PM), Week.THIS)
+    assert plan.horizon.days == (TODAY, SAT, SUN)
+    assert plan.ranking is not None
+    [s] = plan.ranking.rows
+    assert (s.games, s.starts, s.gain) == (2, 2, 2 * units(0.5))
+    assert [d for d, _ in s.filled] == [SAT, SUN]
+    # c1 started in the C slot: today shows only the slots nobody holds.
+    assert plan.ranking.gaps[0] == Gap(TODAY, (("LW", 1), ("D", 2)))
+
+
+async def test_before_the_first_game_today_counts_in_full() -> None:
+    view = league([row("c1", "C", slot="C")], [fa("f", "D", team="TBL")])
+    plan = await plan_week(view, InMemoryRepository(), Source(), FakeClock(NOW), Week.THIS)
+    assert plan.ranking is not None
+    [s] = plan.ranking.rows
+    assert (s.games, s.starts) == (3, 3)
+    assert s.filled[0] == (TODAY, "D")
+
+
+async def test_the_last_day_of_the_week_plans_that_one_day() -> None:
+    sunday = FakeClock(datetime.fromisoformat("2026-11-29T15:00:00Z").timestamp())
+    evening = datetime.fromisoformat("2026-11-30T00:00:00Z").timestamp()  # Sun 19:00 ET
+    source = Source((Game("TBL", "BOS", evening, 2),))
+    view = league([row("c1", "C", slot="C")], [fa("f", "D", team="TBL")])
+    plan = await plan_week(view, InMemoryRepository(), source, sunday, Week.THIS)
+    assert plan.horizon.days == (SUN,)
+    assert plan.ranking is not None
+    assert [(s.add.player_id, s.games) for s in plan.ranking.rows] == [("f", 1)]
+
+
+async def test_next_week_starting_today_splits_todays_slate() -> None:
+    view = league(
+        [row("c1", "C", slot="C")],
+        [fa("f", "D", team="TBL")],
+        week=("2026-11-16", "2026-11-22"),
+        next_week=("2026-11-23", "2026-11-29"),
+    )
+    plan = await plan_week(view, InMemoryRepository(), Source(), FakeClock(FRI_10PM), Week.NEXT)
+    assert plan.horizon.days == (TODAY, SAT, SUN)
+    assert plan.ranking is not None
+    [s] = plan.ranking.rows
+    assert [d for d, _ in s.filled] == [SAT, SUN]

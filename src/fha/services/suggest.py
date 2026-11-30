@@ -18,6 +18,7 @@ Display text is the screens' job; this returns dates, slot types and integer uni
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -86,9 +87,8 @@ class Ranking:
 
 
 def horizon(snapshot: LeagueSnapshot, today: date, week: Week) -> Horizon:
-    """The days to plan for. Today is left out: its lineup is set, and whether an add made
-    today can play today is a Yahoo setting the app doesn't read."""
-    tomorrow = today + timedelta(days=1)
+    """The days to plan for, from today (league 8076's moves take effect at once, so an add
+    made today can play today if his game hasn't started; the services split today's slate)."""
     settings = snapshot.settings
     limit = settings.max_weekly_adds
     has_next = snapshot.next_scoreboard is not None
@@ -97,7 +97,7 @@ def horizon(snapshot: LeagueSnapshot, today: date, week: Week) -> Horizon:
     end = _iso(board.week_end) if board is not None else None
     if first is None or end is None:
         return Horizon(week, (), False, has_next, limit, None)
-    start = max(first, tomorrow)
+    start = max(first, today)
     days = tuple(start + timedelta(days=i) for i in range((end - start).days + 1))
     if week is Week.NEXT:
         # The limit resets, unless Yahoo still reports the week that has ended.
@@ -116,6 +116,39 @@ def _iso(text: str | None) -> date | None:
         return date.fromisoformat(text) if text else None
     except ValueError:
         return None
+
+
+@dataclass(frozen=True)
+class Today:
+    """Today's place in the horizon and the NHL teams whose game today has started
+    (plans/adds-play-today.md §0). ``index`` None: today is not in the horizon."""
+
+    index: int | None = None
+    started: frozenset[str] = frozenset()
+
+    def has_started(self, row: PlayerRow) -> bool:
+        return self.index is not None and team_code(row.nhl_team) in self.started
+
+
+NOT_TODAY = Today()
+
+
+def split_today(
+    dates: Sequence[date], loaded: Sequence[Tonight], today: date, now: float
+) -> tuple[list[frozenset[str]], Today]:
+    """Each day's teams with a game still to play, and today's started teams. A game today
+    has started when its start time is at or before ``now``; one with no start time hasn't.
+    Only today's slate is split; later days are whole."""
+    playing = [frozenset(s.games) for s in loaded]
+    if today not in dates:
+        return playing, NOT_TODAY
+    index = list(dates).index(today)
+    games = loaded[index].games
+    started = frozenset(
+        team for team, g in games.items() if g.start_utc is not None and g.start_utc <= now
+    )
+    playing[index] = playing[index] - started
+    return playing, Today(index, started)
 
 
 async def load_week(
@@ -179,6 +212,26 @@ def _days(
     return days
 
 
+def _day_slots(
+    roster: Sequence[PlayerRow], slots: Mapping[str, int], n_days: int, today: Today
+) -> list[dict[str, int]]:
+    """Each day's starting slots. Today, a player of mine whose game has started holds the
+    starting slot the snapshot shows him in (Yahoo locks it), so today has that many fewer."""
+    per_day = [dict(slots) for _ in range(n_days)]
+    if today.index is not None:
+        held = Counter(r.slot for r in roster if r.slot in slots and today.has_started(r))
+        per_day[today.index] = {slot: max(count - held[slot], 0) for slot, count in slots.items()}
+    return per_day
+
+
+def _pair_days(add_days: frozenset[int], drop: PlayerRow | None, today: Today) -> frozenset[int]:
+    """The add's game days for this swap: less today when the drop's game today has started
+    (assumed: a started player can't be swapped out today)."""
+    if drop is not None and today.has_started(drop):
+        return add_days - {today.index}
+    return add_days
+
+
 def _share_value(values: Sequence[float], share: float) -> float:
     """The value at ``share`` of the sorted values (interpolated: the median at 0.5)."""
     ordered = sorted(values)
@@ -214,9 +267,23 @@ def _candidates(
     return out
 
 
-def add_candidates(view: LeagueView, playing: Sequence[Collection[str]]) -> list[PlayerRow]:
-    """Free agents who could start: a skater at a starting slot type, not out, with a game."""
-    return [fa for fa, _, _ in _candidates(view, starting_slots(view.snapshot), playing)]
+def add_candidates(
+    view: LeagueView,
+    playing: Sequence[Collection[str]],
+    *,
+    today: Today = NOT_TODAY,
+    drop: PlayerRow | None = None,
+) -> list[PlayerRow]:
+    """Free agents who could start: a skater at a starting slot type, not out, with a game
+    he could play for you in a swap for ``drop``."""
+    slots = starting_slots(view.snapshot)
+    return [
+        fa for fa, _, days in _candidates(view, slots, playing) if _pair_days(days, drop, today)
+    ]
+
+
+# A drop option's sort key, the drop, its gain, the cap fit and the pair's games.
+_Best = tuple[tuple[int, bool, float, str], PlayerRow | None, SwapGain, bool | None, int]
 
 
 def rank(
@@ -224,10 +291,12 @@ def rank(
     dates: Sequence[date],
     playing: Sequence[Collection[str]],
     *,
+    today: Today = NOT_TODAY,
     top: int = TOP,
 ) -> Ranking:
     """The best add for each free agent (with his best drop), the top ``top`` by gain, and
-    the gaps. ``playing``: for each of ``dates``, the NHL team codes with a game."""
+    the gaps. ``playing``: for each of ``dates``, the NHL team codes with a game still to
+    play (``split_today``); ``today``: today's index and started teams."""
     if len(dates) != len(playing):
         raise ValueError("one set of playing teams per date")
     mine = view.my_team
@@ -236,20 +305,21 @@ def rank(
     slots = starting_slots(view.snapshot)
     roster = view.roster(mine.team_key)
     days = _days(roster, slots, playing)
+    per_day = _day_slots(roster, slots, len(dates), today)
     open_spot = has_open_spot(view)
     room = cap_room(view.cap, mine.payroll)
     drops: list[PlayerRow | None] = [*([None] if open_spot else []), *drop_options(roster)]
-    weeks = [drop_week(days, slots, d.player_id if d else None) for d in drops]
+    weeks = [drop_week(days, per_day, d.player_id if d else None) for d in drops]
     hits = [drop_cap_hit(mine, d) if d else None for d in drops]
     rows: list[Suggestion] = []
     for fa, player, add_days in _candidates(view, slots, playing):
-        best: tuple[tuple[int, bool, float, str], PlayerRow | None, SwapGain, bool | None] | None
-        best = None
+        best: _Best | None = None
         for drop, week, hit in zip(drops, weeks, hits, strict=True):
             ok = fits(fa.aav, room) if drop is None else swap_ok(room, hit, fa.aav)
             if ok is False:
                 continue
-            result = week.gain(player, add_days)
+            pair_days = _pair_days(add_days, drop, today)
+            result = week.gain(player, pair_days)
             # The highest gain; on a tie the open spot, then the weakest drop, then the id.
             key = (
                 -result.gain,
@@ -258,21 +328,25 @@ def rank(
                 drop.player_id if drop else "",
             )
             if best is None or key < best[0]:
-                best = (key, drop, result, ok)
+                best = (key, drop, result, ok, len(pair_days))
         if best is None or best[2].gain < MIN_GAIN:
             continue
-        _, drop, result, ok = best
+        _, drop, result, ok, n_games = best
         filled = tuple((dates[i], slot) for i, slot in result.filled)
-        rows.append(Suggestion(fa, drop, result.gain, result.starts, len(add_days), filled, ok))
+        rows.append(Suggestion(fa, drop, result.gain, result.starts, n_games, filled, ok))
     rows.sort(key=lambda s: (-s.gain, -_value(s.add), s.add.name, s.add.player_id))
-    return Ranking(_gaps(dates, days, slots), tuple(rows[:top]), open_spot)
+    return Ranking(_gaps(dates, days, per_day), tuple(rows[:top]), open_spot)
 
 
 def _gaps(
-    dates: Sequence[date], days: Sequence[Sequence[LineupPlayer]], slots: Mapping[str, int]
+    dates: Sequence[date],
+    days: Sequence[Sequence[LineupPlayer]],
+    per_day: Sequence[Mapping[str, int]],
 ) -> tuple[Gap, ...]:
+    """Each day's starting slots the best lineup leaves empty (today: among those no started
+    player holds)."""
     gaps = []
-    for day, players in zip(dates, days, strict=True):
+    for day, players, slots in zip(dates, days, per_day, strict=True):
         taken = list(best_lineup(players, slots).assignment.values())
         empty = tuple(
             (slot, count - taken.count(slot))
@@ -284,14 +358,21 @@ def _gaps(
 
 
 def replace_gains(
-    view: LeagueView, drop: PlayerRow, rows: Sequence[PlayerRow], playing: Sequence[Collection[str]]
+    view: LeagueView,
+    drop: PlayerRow,
+    rows: Sequence[PlayerRow],
+    playing: Sequence[Collection[str]],
+    *,
+    today: Today = NOT_TODAY,
 ) -> dict[str, SwapGain]:
     """Replace's Week + and Starts: each free agent in ``rows`` swapped for ``drop``."""
     mine = view.my_team
     if mine is None:
         return {}
     slots = starting_slots(view.snapshot)
-    week = drop_week(_days(view.roster(mine.team_key), slots, playing), slots, drop.player_id)
+    roster = view.roster(mine.team_key)
+    per_day = _day_slots(roster, slots, len(playing), today)
+    week = drop_week(_days(roster, slots, playing), per_day, drop.player_id)
     gains = {}
     for fa in rows:
         player = _lineup_player(fa, slots)
@@ -299,14 +380,21 @@ def replace_gains(
             player = LineupPlayer(fa.player_id, frozenset(), 0.0)
             add_days: frozenset[int] = frozenset()
         else:
-            add_days = _game_days(fa, playing)
+            add_days = _pair_days(_game_days(fa, playing), drop, today)
         gains[fa.player_id] = week.gain(player, add_days)
     return gains
 
 
-def games(row: PlayerRow, playing: Sequence[Collection[str]]) -> int:
-    """His NHL team's games over the horizon."""
-    return len(_game_days(row, playing))
+def games(
+    row: PlayerRow,
+    playing: Sequence[Collection[str]],
+    *,
+    today: Today = NOT_TODAY,
+    drop: PlayerRow | None = None,
+) -> int:
+    """His NHL team's games over the horizon that he could play for you in a swap for
+    ``drop`` (Starts' M)."""
+    return len(_pair_days(_game_days(row, playing), drop, today))
 
 
 @dataclass(frozen=True)
@@ -330,7 +418,8 @@ async def plan_week(
 ) -> WeekPlan:
     """The horizon, its slates and the ranking. Any unavailable day blocks the ranking:
     never a value from part of the week. With no adds left only the gaps are shown."""
-    plan = horizon(view.snapshot, eastern_date(clock), week)
+    today = eastern_date(clock)
+    plan = horizon(view.snapshot, today, week)
     if not plan.known or not plan.days:
         return WeekPlan(plan, (), (), None)
     loaded = await load_week(repo, source, clock, plan.days)
@@ -338,5 +427,6 @@ async def plan_week(
     if missing:
         return WeekPlan(plan, loaded, missing, None)
     top = 0 if plan.adds_left == 0 else TOP
-    ranking = rank(view, plan.days, [frozenset(s.games) for s in loaded], top=top)
+    playing, started = split_today(plan.days, loaded, today, clock.now())
+    ranking = rank(view, plan.days, playing, today=started, top=top)
     return WeekPlan(plan, loaded, (), ranking)

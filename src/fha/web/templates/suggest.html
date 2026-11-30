@@ -22,7 +22,7 @@
 {% elif not h.days %}
 <p>No days left this week.{% if h.has_next %} <a href="{{ url('/rosters/suggest', params, week='next') }}">Plan next week</a>.{% endif %}</p>
 {% else %}
-<p class="horizon">{{ 'This week' if week == 'this' else 'Next week' }}: {{ h.days|days_span }}{% if week == 'this' %} (today is left out: its lineup is set){% endif %}</p>
+<p class="horizon">{{ 'This week' if week == 'this' else 'Next week' }}: {{ h.days|days_span }}{% if has_today %} (today counts only games that haven't started){% endif %}</p>
 <p class="adds-left">{% if week == 'this' %}Adds left: {% if h.adds_left is none %}unknown{% else %}{{ h.adds_left }} of {{ h.max_adds }}{% endif %}{% else %}Adds next week: {{ 'unknown' if h.adds_left is none else h.adds_left }}{% endif %}</p>
 {% for s in plan.stale %}<p class="muted">Schedule for {{ s.date|day_name }} from {{ s.age|ago }}.</p>
 {% endfor %}
@@ -45,7 +45,7 @@
 {% if h.adds_left == 0 %}
 <p class="no-adds">No adds left this week{% if h.has_next %}: <a href="{{ url('/rosters/suggest', params, week='next') }}">next week</a> resets the limit{% endif %}.</p>
 {% else %}
-<p class="muted">Available players may be on waivers; Yahoo says so when you add one. Each add is shown with his best drop{% if plan.ranking.open_spot %} (you have an open spot, so some need no drop){% endif %}.</p>
+<p class="muted">Available players may be on waivers; Yahoo says so when you add one, and a player on waivers can't play until his claim clears. Each add is shown with his best drop{% if plan.ranking.open_spot %} (you have an open spot, so some need no drop){% endif %}.</p>
 <div class="table-wrap">
 <table class="data suggest">
   <thead><tr><th class="first">Add</th><th>Pos</th><th>Team</th><th class="num">TTLTST</th><th>Drop</th><th class="num">Week +</th><th class="num">Starts</th><th>Fills</th><th></th></tr></thead>

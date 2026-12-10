@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from fha.domain.sheet_arrange import ArrangePlan, Binding, Rebind, plan_arrange
 from fha.domain.sheet_update import TabLayout
@@ -44,6 +44,7 @@ from fha.services.sheet_update import (
     _write_and_verify,
     build_update,
     journaled_write,
+    read_generation,
 )
 from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet, ParsedTab
 from fha.sources.league_sheet.source import LeagueSheetSource
@@ -71,6 +72,7 @@ class ArrangeUpdate:
     # rebind's source must still hold when it is persisted (§0.6).
     bindings: Mapping[str, Binding] = field(default_factory=dict)
     sheet: ParsedSheet | None = None  # the read planned from; None when ``problem`` is set
+    gen: int = 0  # the write generation read just before that read (G0, plan §0.9)
 
 
 async def prepare_arrange(
@@ -84,11 +86,13 @@ async def prepare_arrange(
     automatic matches persist, as on every screen. A failed read
     (``LeagueSheetError``) or storage failure (``RepositoryError``) is raised for the
     caller to word."""
+    gen = await read_generation(repo)  # G0: just before the read the plan comes from
     sheet = await read_league_sheet(repo, source, clock)  # fresh: carries salary_exact
     reports = await tab_reports(repo, sheet, snapshot.teams, await load_aliases(repo))
     sync = await _sync(repo, snapshot, sheet, reports)
     bindings = {} if sync.tab is None else await load_row_binding_entries(repo, sync.tab.name)
-    return _arranged(sheet, sync, reports, bindings)  # after this match's own saves
+    # after this match's own saves
+    return replace(_arranged(sheet, sync, reports, bindings), gen=gen)
 
 
 async def _sync(
@@ -246,7 +250,7 @@ async def write_arrange(
         )
 
     journal = WriteJournal(repo, by, "arrange")
-    return await journaled_write(journal, clock, written, before_post, send)
+    return await journaled_write(journal, clock, written, before_post, send, gen0=update.gen)
 
 
 def _unverified(written: int, why: str) -> WriteResult:

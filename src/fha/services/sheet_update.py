@@ -38,8 +38,10 @@ from fha.domain.sheet_update import (
 )
 from fha.services.aliases import load_aliases
 from fha.services.clock import Clock
+from fha.services.documents import update_document
 from fha.services.free_agents import load_free_agent_salaries, row_key
 from fha.services.league_sheet import (
+    COLLECTION,
     RowMatch,
     TabReport,
     bind_written_rows,
@@ -58,7 +60,7 @@ from fha.sources.league_sheet.writer import (
     UncertainWriteError,
 )
 from fha.sources.yahoo.models import IR_SLOTS, LeagueSnapshot, Player
-from fha.storage.repository import Repository, RepositoryError
+from fha.storage.repository import Document, Repository, RepositoryError
 
 log = logging.getLogger(__name__)
 
@@ -263,12 +265,84 @@ ATTEMPT_SECONDS = 600
 BLOCKED = {
     "earlier_unknown": "an earlier write's outcome isn't known yet",
     "arrange_unconfirmed": "an ordering write isn't confirmed yet",
+    # the write generation's claim and last check (plan tab-order §0.9)
+    "write_in_progress": "another write is in progress",
+    "write_interrupted": "an earlier write was interrupted: try again",
+    "generation_changed": "the tab changed since it was read",
 }
+# The write generation (plan tab-order §0.9): {"gen", "owner", "deadline"}. Every
+# journaled write reads ``gen`` (G0) just before the fresh sheet read it plans from,
+# claims it when recording its attempt, and releases it after sending; so a plan is
+# sent only if no other write was in flight or finished since its read.
+GENERATION = "write_generation"  # in COLLECTION; missing reads as gen 0, no owner
+RELEASE_FAILED = (
+    f"The app couldn't finish recording this write: other writes wait up to "
+    f"{ATTEMPT_SECONDS // 60} minutes."
+)
 
 
 def attempt_kind(attempt: Mapping[str, Any]) -> AttemptKind:
     """The attempt's kind; a record from before kinds existed is a roster sync."""
     return cast(AttemptKind, attempt.get("kind", "sync"))
+
+
+async def read_generation(repo: Repository) -> int:
+    """G0: the write generation now. Read it immediately before the fresh sheet read
+    whose plan will be sent (never a preview's)."""
+    doc = await repo.get(COLLECTION, GENERATION)
+    return 0 if doc is None else int(doc["gen"])
+
+
+async def _claim(repo: Repository, gen0: int, owner: str, now: float) -> str | None:
+    """Claim the generation for ``owner``, or the code refusing it. A live owner
+    refuses; an expired one is taken over (owner cleared, ``gen`` bumped) and this
+    request still refuses; a ``gen`` other than ``gen0`` refuses."""
+    verdict: str | None = None
+
+    def change(doc: Document | None) -> Document | None:
+        nonlocal verdict
+        doc = doc if doc is not None else {"gen": 0}
+        if doc.get("owner") is not None:
+            if doc["deadline"] > now:
+                verdict = "write_in_progress"
+                return None
+            verdict = "write_interrupted"
+            return {"gen": doc["gen"] + 1}
+        if doc["gen"] != gen0:
+            verdict = "generation_changed"
+            return None
+        verdict = None
+        return {"gen": gen0 + 1, "owner": owner, "deadline": now + ATTEMPT_SECONDS}
+
+    await update_document(repo, COLLECTION, GENERATION, change)
+    return verdict
+
+
+async def _still_claimed(repo: Repository, gen0: int, owner: str, now: float) -> bool:
+    doc = await repo.get(COLLECTION, GENERATION)
+    return (
+        doc is not None
+        and doc["gen"] == gen0 + 1
+        and doc.get("owner") == owner
+        and doc["deadline"] > now
+    )
+
+
+async def _release(repo: Repository, owner: str) -> bool:
+    """End ``owner``'s claim (bump ``gen``, clear the owner) while it still holds it;
+    False only if the app's storage failed (a claim taken over is no failure)."""
+
+    def change(doc: Document | None) -> Document | None:
+        if doc is None or doc.get("owner") != owner:
+            return None
+        return {"gen": doc["gen"] + 1}
+
+    try:
+        await update_document(repo, COLLECTION, GENERATION, change)
+    except RepositoryError as error:
+        log.warning("Sheet write generation could not be released (%s)", type(error).__name__)
+        return False
+    return True
 
 
 def has_unresolved_attempt(
@@ -292,11 +366,13 @@ def attempt_blocker(
     now: float,
     *,
     exclude: str | None = None,
+    source: AttemptSource = "manual",
 ) -> str | None:
-    """The code refusing a write of ``kind``, or None. An ordering write waits for
-    every unresolved attempt; a roster sync waits only for an ordering one (an
-    unresolved sync attempt is the preview's warning, as before)."""
-    if kind == "arrange":
+    """The code refusing a write of ``kind`` by ``source``, or None. An ordering
+    write and every automatic write wait for every unresolved attempt (TO-R1 F4);
+    a manual roster sync waits only for an ordering one (an unresolved sync attempt
+    is the preview's warning, as before)."""
+    if kind == "arrange" or source == "auto":
         blocked = has_unresolved_attempt(attempts, now, exclude=exclude)
         return "earlier_unknown" if blocked else None
     blocked = has_unresolved_attempt(attempts, now, kind="arrange", exclude=exclude)
@@ -323,7 +399,8 @@ class WriteJournal:
         )
 
     async def blocker(self, now: float, exclude: str | None = None) -> str | None:
-        return attempt_blocker(self.kind, await self.repo.all(WRITE_ATTEMPTS), now, exclude=exclude)
+        attempts = await self.repo.all(WRITE_ATTEMPTS)
+        return attempt_blocker(self.kind, attempts, now, exclude=exclude, source=self.source)
 
     async def clear(self, attempt_id: str) -> bool:
         try:
@@ -346,6 +423,9 @@ class WriteResult:
     changes: tuple[str, ...] = ()
     attempt_id: str | None = None
     attempt_cleanup_failed: bool = False
+    # The write generation's claim couldn't be released: every write waits for its
+    # deadline (plan tab-order §0.9).
+    release_failed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -372,7 +452,12 @@ async def write_update(
 ) -> WriteResult:
     """Re-read the sheet, recompute the plan, and write it only if it is the one the
     owner saw (``expected`` is the preview's digest) and every other tab is protected
-    against the app. Then bind the new rows and read the tab back."""
+    against the app. Then bind the new rows and read the tab back. Under a
+    ``journal``, the send takes part in the write generation (``journaled_write``)."""
+    try:
+        gen0 = await read_generation(repo)
+    except RepositoryError:
+        return _storage_failed()
     try:
         sheet = await read_league_sheet(repo, source, clock)
     except LeagueSheetError as e:
@@ -447,7 +532,7 @@ async def write_update(
 
     if journal is None:
         return await send(before_post, None)
-    return await journaled_write(journal, clock, len(plan.edits), before_post, send)
+    return await journaled_write(journal, clock, len(plan.edits), before_post, send, gen0=gen0)
 
 
 Send = Callable[[BeforePost | None, Callable[[], None] | None], Awaitable[WriteResult]]
@@ -462,10 +547,17 @@ async def journaled_write(
     cells: int,
     before_post: BeforePost | None,
     send: Send,
+    *,
+    gen0: int,
 ) -> WriteResult:
-    """Send under an attempt record: refused while an unresolved attempt blocks this
+    """The one helper every journaled write sends through (plan tab-order §0.6, §0.9).
+
+    Send under an attempt record: refused while an unresolved attempt blocks this
     kind (checked again in the last callback before sending, this attempt excluded);
-    the record is cleared unless the outcome is unknown after sending."""
+    the record is cleared unless the outcome is unknown after sending. The write
+    claims the generation ``gen0`` (``read_generation``, read before the fresh sheet
+    read planned from) after recording, must still hold it in the last check, and
+    releases it in the ``finally``, whatever the result."""
     try:
         blocked = await journal.blocker(clock.now())
     except RepositoryError:
@@ -476,7 +568,9 @@ async def journaled_write(
     attempt_id = secrets.token_hex(8)
     post_started = False
     recorded = False
+    claimed = False
     cleared = True
+    released = True
     result: WriteResult | None = None
 
     def posting() -> None:
@@ -487,25 +581,45 @@ async def journaled_write(
         if before_post is not None and (code := await before_post()) is not None:
             return code
         try:
-            return await journal.blocker(clock.now(), exclude=attempt_id)
+            now = clock.now()
+            if (code := await journal.blocker(now, exclude=attempt_id)) is not None:
+                return code
+            held = await _still_claimed(journal.repo, gen0, attempt_id, now)
+            return None if held else "generation_changed"
         except RepositoryError:
             return "storage_failed"
 
     try:
         try:
             await journal.record(attempt_id, clock.now(), cells)
+            recorded = True
+            claimed = True  # from here, release: a claim whose answer was lost may hold
+            refused = await _claim(journal.repo, gen0, attempt_id, clock.now())
         except RepositoryError:
             result = _storage_failed()
         else:
-            recorded = True
-            result = await send(last_check, posting)
+            if refused is not None:
+                claimed = False  # nothing was claimed (a takeover cleared the owner)
+                result = WriteResult(
+                    "refused", f"Nothing was written: {BLOCKED[refused]}.", refused
+                )
+            else:
+                result = await send(last_check, posting)
     finally:
         if not post_started or (result is not None and result.kind != "unknown"):
             cleared = await journal.clear(attempt_id)
+        if claimed:
+            released = await _release(journal.repo, attempt_id)
+    if not released:
+        result = replace(
+            result,
+            message=f"{result.message} {RELEASE_FAILED}",
+        )
     return replace(
         result,
         attempt_id=attempt_id if recorded or not cleared else None,
         attempt_cleanup_failed=not cleared,
+        release_failed=not released,
     )
 
 

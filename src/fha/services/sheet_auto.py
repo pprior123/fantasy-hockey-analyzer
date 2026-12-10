@@ -84,6 +84,7 @@ class AutoUpdate:
     payroll_after: int | None = None
     attempt_id: str | None = None
     roster_date: str | None = None  # Yahoo's date for the fresh roster the update used
+    release_failed: bool = False  # the write generation's claim stays until its deadline
 
 
 async def enabled(repo: Repository) -> bool:
@@ -124,6 +125,7 @@ async def log_entries(repo: Repository) -> list[AutoUpdate]:
             if doc_id.startswith(ATTEMPT_PREFIX)
             else None,
             roster_date=doc.get("roster_date"),
+            release_failed=doc.get("release_failed", False),
         )
         for doc_id, doc in await _ordered_log(repo)
     ]
@@ -156,6 +158,8 @@ async def _record_log(repo: Repository, result: AutoUpdate) -> None:
     }
     if result.roster_date is not None:
         doc["roster_date"] = result.roster_date
+    if result.release_failed:
+        doc["release_failed"] = True
     if result.outcome == "written":
         doc.update(changes=list(result.changes), payroll_after=result.payroll_after)
     await repo.put(AUTO_LOG, doc_id, doc)
@@ -409,4 +413,5 @@ def _write_outcome(
         cells=result.attempted,
         payroll_after=result.payroll,
         attempt_id=result.attempt_id,
+        release_failed=result.release_failed,
     )

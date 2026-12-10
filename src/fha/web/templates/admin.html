@@ -75,6 +75,7 @@
       {% if entry.changes %} · {{ entry.changes|join(", ") }}{% endif %}
       {% if entry.cells %} ({{ entry.cells }} {{ 'cell' if entry.cells == 1 else 'cells' }}){% endif %}
       {% if entry.payroll_after is not none %} · PAYROLL {{ money(entry.payroll_after) }}{% endif %}
+      {% if entry.release_failed %} · other writes waited up to 10 minutes (not released){% endif %}
     </li>
     {% endfor %}
   </ul>

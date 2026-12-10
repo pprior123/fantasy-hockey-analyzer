@@ -11,5 +11,6 @@
     Your tab wasn't updated automatically: {{ result.reason }}.
     <a href="/admin/sheet/update">Update my tab</a>
     {% endif %}
+    {% if result.release_failed %}The app couldn't finish recording this write: other writes wait up to 10 minutes.{% endif %}
   </p>
 </div>

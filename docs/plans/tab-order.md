@@ -422,5 +422,18 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
 - **TO-1 (done, `d88a394`):** `SheetRow.salary_exact` is left out of equality (`compare=False`), so a fresh row
   still equals its stored round trip. TO-2 and TO-3b read the field directly; never rely on `==` between rows to
   compare exact salaries.
+- **TO-2 (done, `f924400`):** `plan_arrange(rows, layout, roster, bindings, *, sync, salary_exact)` in
+  `domain/sheet_arrange.py`. `sync` is the full `plan_update` result on the same read; `salary_exact` maps a row
+  number to its exact amount (a missing row refuses as not whole dollars); `bindings` maps a row key to
+  `(player_id, how)`. team-lead accepted, 2026-12-10:
+  - **Refusal order:** the first group is reported together (needs a match, update your tab first, columns,
+    formula, salary, missing Yahoo name). The final-key refusals (a collision, a key stored for another player) come
+    only when that group is empty, since keys mean nothing until names and matches are sound.
+  - A matched row whose player is off the roster, or two rows on one player, reads "Row N needs a match".
+  - A named IR-labelled row outside the IR block is filtered as `plan_update` does; sync refuses it, so "Update
+    your tab first".
+  - `Rebind.how` is the source key's stored `how`, or None when that key has no stored binding for this player.
+- **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
+  None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,
   `services/sheet_update.py:258`) reads as `sync`.

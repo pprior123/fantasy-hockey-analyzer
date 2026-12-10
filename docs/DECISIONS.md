@@ -2994,3 +2994,21 @@ indexes.
 over); today without held slots (overstates the gain and shows false gaps);
 today only before the first game (throws away the late games, when the owner
 looks for an add).
+
+## 2026-12-10 — Arranging the owner's tab: no formula depends on a player's row
+
+**What.** The tab-order feature (plan `docs/plans/tab-order.md`, PR #36)
+rewrites the four player cells of the owner's tab to tidy and order them, so a
+player's cells can change row. That is safe only if no formula in the league
+sheet depends on which row a player is in. The owner answered: "in my league
+sheet there is only total salary calculation that would point at a player's
+cells." That is the tab's PAYROLL sum over the whole player range, which
+arranging leaves unchanged: every destination row is inside it.
+
+**Why.** The plan made this answer the prerequisite for turning arranging on
+(`ARRANGE_ENABLED`, checked at every entry point). With it recorded, the last
+phase (TO-6) enables arranging once the implementation review approves.
+
+**Alternatives.** Moving whole rows with the Sheets API (keeps references to a
+player's row pointing at him, but moves cells the app must never touch; ruled
+out by the plan, §0.1); keeping arranging off (the owner asked for it).

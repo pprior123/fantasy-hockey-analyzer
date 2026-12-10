@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **approved, v3.2**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. Enabling waits for the owner's answer (§3). The owner needs no review of plans.
+Status: **approved, v3.2**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turns arranging on. The owner needs no review of plans.
 
 ## The request
 
@@ -58,6 +58,9 @@ that's not needed anymore".
 1. **Mechanism: rewrite the four cells as values.** No row is inserted, deleted or moved as a whole. Column A and
    every other cell are never read or written. This is SPEC §4a's contract.
    - The owner's answer (2026-12-10): his player rows hold "just the four" cells.
+   - **Prerequisite met (the owner, 2026-12-10, 08:02 PST):** "in my league sheet there is only total salary
+     calculation that would point at a player's cells." That is PAYROLL's sum over the whole range, which arranging
+     leaves unchanged (every slot is inside it). Recorded in DECISIONS.
    - **Prerequisite for turning arranging on (TO-P2 F1, TO-S1 point 1, TO-P3 F1):** the owner confirms that no
      formula in the sheet depends on **which row** a player is in on his tab. That covers a single player's cell, a
      SUM over some specific player rows, and a positional lookup (INDEX/OFFSET/VLOOKUP into his rows). PAYROLL's SUM
@@ -302,7 +305,8 @@ planner boundary (TO-P2 F8).
    - SPEC §4a: "Arranging my tab" and the automatic path.
    - DECISIONS: a new dated entry with §0, §1 and the trade-off.
    - The plan's notes.
-   - `ARRANGE_ENABLED = True` only if the owner has answered §3 with no.
+   - `ARRANGE_ENABLED = True`: the owner answered §3 with no (2026-12-10). Enable it only after TO-5's
+     implementation review approves.
 
 Gates in every phase, run by developer before the commit. Quiet output: log to a file and print the summary and
 failures only.
@@ -318,10 +322,13 @@ After the merge, the owner opens Admin → Tidy my tab, checks the preview and c
 
 ## 3. Open questions
 
-- **For the owner (blocks enabling, TO-6, not building):** does any formula anywhere in the league sheet (another
-  tab, the summary) depend on which row a player is in on your tab? That covers a single player's cell, a total
-  over some specific rows, or a lookup into your rows. Your PAYROLL total over the whole range is fine. Asked
-  2026-12-10, widened after TO-P3 F1.
+None open.
+
+- **Answered (the owner, 2026-12-10):** does any formula anywhere in the league sheet (another tab, the summary)
+  depend on which row a player is in on your tab? That covers a single player's cell, a total over some specific
+  rows, or a lookup into your rows. Your PAYROLL total over the whole range is fine. Asked 2026-12-10, widened
+  after TO-P3 F1. **The answer:** "in my league sheet there is only total salary calculation that would point at a
+  player's cells." So no: the prerequisite in §0.1 is met.
 
 ## 4. Review triage
 

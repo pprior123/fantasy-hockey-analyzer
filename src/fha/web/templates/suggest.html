@@ -15,7 +15,7 @@
   <a class="chip {{ 'on' if week == 'next' else '' }}" href="{{ url('/rosters/suggest', params, week='next') }}">Next week</a>
 </nav>
 {% endif %}
-<p class="muted">Week + is TTLTST × the starts an add would get in your best daily lineup, minus whom he benches and what the drop loses. Not a projection: a player plays when his NHL team has a game and he isn't out.</p>
+<p class="muted">Week + is TTLTST × the starts an add would get in your best daily lineup, minus whom he benches and what the drop loses. Not a projection: a player plays when his NHL team has a game and he isn't out. Net starts is your team's starts that week with the swap minus without it, in your best daily lineups. Fills lists the add's own starts.</p>
 
 {% if not h.known %}
 <p>{{ 'This' if week == 'this' else 'Next' }} week's dates aren't known yet, so there is nothing to plan.</p>
@@ -48,7 +48,7 @@
 <p class="muted">Available players may be on waivers; Yahoo says so when you add one, and a player on waivers can't play until his claim clears. Each add is shown with his best drop{% if plan.ranking.open_spot %} (you have an open spot, so some need no drop){% endif %}.</p>
 <div class="table-wrap">
 <table class="data suggest">
-  <thead><tr><th class="first">Add</th><th>Pos</th><th>Team</th><th class="num">TTLTST</th><th>Drop</th><th class="num">Week +</th><th class="num">Starts</th><th>Fills</th><th></th></tr></thead>
+  <thead><tr><th class="first">Add</th><th>Pos</th><th>Team</th><th class="num">TTLTST</th><th>Drop</th><th class="num">Week +</th><th class="num">Net starts</th><th>Fills</th><th></th></tr></thead>
   <tbody>
   {% for s in plan.ranking.rows %}
   <tr>
@@ -58,7 +58,7 @@
     <td class="num">{{ s.add.ttltst|number(3) }}</td>
     <td>{% if s.drop %}{{ s.drop.name }}{% if s.drop.status %} <span class="badge">{{ s.drop.status }}</span>{% endif %} <span class="muted">{{ s.drop.ttltst|number(3) }}</span>{% else %}<span class="muted">open spot</span>{% endif %}</td>
     <td class="num good">{{ s.gain|week_plus }}</td>
-    <td class="num">{{ s.starts }} of {{ s.games }}</td>
+    <td class="num {{ 'good' if s.net_starts > 0 else '' }}">{{ s.net_starts|net_starts }}</td>
     <td>{{ s.filled|fills }}</td>
     <td>{% if s.drop %}<a href="{{ url('/rosters/replace', {'season': season}, drop=s.drop.player_id, week=week) }}">Replace</a>{% endif %}</td>
   </tr>

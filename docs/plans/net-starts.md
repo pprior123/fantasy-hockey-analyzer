@@ -1,7 +1,8 @@
 # Plan: show the net change in my team's starts for a swap
 
-Status: **approved**, 2026-12-10, after quality-mgr's plan review (NS-P1: ready with changes, 3 findings, all
-accepted; triage in §4). The owner needs no review of plans.
+Status: **implemented**, 2026-12-10: phase 1 in `4591892` (NS-1), phase 2 in NS-2; notes in §5. Approved the same
+day after quality-mgr's plan review (NS-P1: ready with changes, 3 findings, all accepted; triage in §4). The owner
+needs no review of plans.
 
 ## The request
 
@@ -191,4 +192,25 @@ branch; the solver reaches maximum cardinality; worked examples A and B; the del
 
 ## 5. Implementation notes
 
-(To come.)
+- **Phase 1** (`4591892`): `SwapGain.net_starts` in `src/fha/domain/lineup.py`, test first, mutmut clean.
+- **Phase 2** (NS-2): as §2 lists, with these choices:
+  - The rank oracle (`test_suggest.py`) now returns the add's own starts and the team's net per row, and `rank` is
+    compared on both (`len(s.filled)`, `s.net_starts`). The test also asserts that some row's net differs from the
+    add's starts, so the check can't pass by both being his starts.
+  - The lock-boundary numbers are service tests: `test_a_game_starting_now_has_started_and_leaves_the_net` (a
+    one-team slate at `start_utc - 1` and at `start_utc`: net 3, then 2), `test_a_started_drop_counts_no_start_
+    today_in_the_net` (the old Starts' M test, rewritten so today has an empty LW slot only the started-drop rule
+    keeps the add out of; checked by hand: pricing `rank` with `add_days` instead of `pair_days` fails it), and `test_a_started_drop_removes_today_from_the_adds_
+    days`, which now also prices the drop who hasn't started (net 0: x takes d's starts).
+  - Worked example B is `test_worked_example_b_lists_a_positive_gain_with_a_negative_net`. Example A isn't a
+    test of its own; a net of 0 with two starts of the add's own is `fd` in
+    `test_replace_gains_price_every_listed_free_agent_for_the_drop` (he takes d1's two starts), and `out` there
+    pins a net of -2 (the drop's starts go, nobody takes them).
+  - On the page, `starts_m` became `listed` (names only). The three demo lock-boundary tests keep their text
+    assertions and now check who is listed: the adds listed before the boundary whose game is later today are
+    still listed at it, and with a started
+    drop the listed adds are a subset of the late drop's and keep everyone who doesn't depend on today.
+  - The cell text and the `good` mark are checked on every Suggest and Replace row
+    (`assert_net_starts_cells`). The default demo slate gives every Replace row a net of 0, so
+    `test_net_starts_reads_plus_zero_and_minus_and_marks_only_gains_good` uses a slate where half the teams rest on
+    Saturday, which shows `+1`, `0`, `-1` and `-2` for the demo's drop 9017.

@@ -398,6 +398,8 @@ planner boundary (TO-P2 F8).
      left-the-roster test unchanged.
    - **TO-F3, small fixes:** exact salaries in the arrange lost-answer check (F7); the generated property checks
      position and team too (F8).
+   - **TO-F4** (after TO-R2): its two Medium findings, the last check's clock and the legacy read only when
+     unmigrated. Then **TO-R3**, a narrow re-check of TO-F4.
    - **TO-R2** (narrow re-check of TO-F1 to TO-F3) names in its scope: the migration, crash takeover, a failed
      release, and the same-team rebind.
 6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
@@ -544,6 +546,18 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
 | 4 | High | The `_rev` rule left a cleanup lag between two documents; writers must carry the revision they were validated under (Admin POST, a landed sync). | §0.9 one bindings document (the reviewer's first option): `bind_tab` drops rows in the same update; every row writer carries `(team, tab_rev)`; migration from the old document. TO-F2a. |
 | 5 | — | F6 needs one serialized writer for the whole file, in the contract and SPEC §3; coordinate both `write_update` paths; keep the no-change path, digest and wording. | §0.8 and §0.9 text. TO-F1, TO-F2a. |
 
+### TO-R2 (narrow re-check of TO-F1 to TO-F3, quality-mgr, 2026-12-10, at `0011c1a`): changes needed, 2 new Medium
+
+Every TO-R1 finding (F1-F8) and TO-S2 points 2-5 closed; point 1 open on the final expiry (new finding 1). The
+reviewer accepts the TO-F2b fail-safe (`ordering_unverified` for a same-player autosave at an absent final key).
+team-lead checked both new findings against the code (`sheet_update.py:585-595`, `league_sheet.py:718-735`); both
+accepted.
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | Medium | The last check samples `now` before awaiting the blocker and the generation read, so a claim expiring during those reads still sends. | Sample the clock after the generation document is read, immediately before deciding; a test with an otherwise valid claim and no takeover, expiry landing during the read. TO-F4. |
+| 2 | Medium | `_update_bindings` reads the legacy document before every write, so after migration a failed legacy read blocks a healthy write (an Admin confirm, a sync's settlement after Google wrote). The §5 TO-F2a note called the read harmless: wrong. | Read the legacy document only when the conditional update meets a snapshot without `rows`; a retry that sees `rows` ignores it. A test: migrated document, legacy read failing, the write succeeds. TO-F4. |
+
 ## 5. Implementation notes
 
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does
@@ -618,8 +632,8 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
     its order (the `("sync", "sync", "write_in_progress")` case does).
 - **TO-F2a (done, `0dd553b`), accepted by team-lead:**
   - `league_sheet.py`: `Bindings` (one read), `TabBinding(team_key, tab_rev)`, `load_bindings`, `tab_rev(doc, tab)`,
-    `holds(doc, tab, binding)`, `_update_bindings` (the one write helper; it carries the migration and reads the
-    legacy document before every update, a harmless extra read). `TabReport.tab_rev` and `.binding`.
+    `holds(doc, tab, binding)`, `_update_bindings` (the one write helper; it carries the migration; it read the
+    legacy document before every update, which TO-R2 finding 2 showed is a live dependency: TO-F4). `TabReport.tab_rev` and `.binding`.
   - Row writers: `tab_reports` (per tab, the snapshot's binding); `confirm_row(..., binding)` raises "the tab's
     binding changed: check it again"; `bind_written_rows(..., binding) -> bool` returns False with a log line and no
     flag on the `WriteResult` (Google already has the change; the next page re-matches the rows by name);

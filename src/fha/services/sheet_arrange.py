@@ -277,6 +277,7 @@ async def write_arrange(
             deadline=deadline,
             before_post=check,
             on_send=on_send,
+            exact=True,
         )
 
     journal = WriteJournal(repo, by, "arrange")

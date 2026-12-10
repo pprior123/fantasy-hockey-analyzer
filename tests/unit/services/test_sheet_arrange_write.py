@@ -384,6 +384,20 @@ async def test_a_lost_answer_with_old_mixed_or_unknown_cells_persists_no_rebind(
         assert [d["kind"] for d in (await repo.all(WRITE_ATTEMPTS)).values()] == ["arrange"]
 
 
+async def test_a_lost_answer_is_checked_on_exact_salaries() -> None:
+    # every new cell is there but row 8's salary, which reads $0.25 off: not "went through"
+    repo = await planned_repo()
+    before = await stored(repo)
+    cents = arranged(ARRANGED.players[0], s.Player("Wall, Cy", "LW", "Bos", 1_000_000.25))
+    result, _, _ = await arrange(
+        live(SYNCED, TAB_TWO), cents, repo=repo, writer=FakeLeagueSheetWriter(LOST)
+    )
+    assert (result.kind, result.code, result.applied) == ("unknown", "lost_answer", "maybe")
+    assert "went through" not in result.message
+    assert await stored(repo) == before  # no rebind persisted
+    assert [d["kind"] for d in (await repo.all(WRITE_ATTEMPTS)).values()] == ["arrange"]
+
+
 # ---------------------------------------------------------------- before the write
 
 

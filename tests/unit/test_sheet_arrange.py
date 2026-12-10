@@ -733,8 +733,10 @@ def test_arranging_properties(
     # Pinned lines, skipped rows and empty IR rows are never edited.
     assert {e.row for e in p.edits} <= slots | set(ir_players)
     # Each player's four cells end up in exactly one row: the salary goes with the
-    # name, and an IR player keeps his row.
+    # name, position and team are that player's Yahoo values, and an IR player keeps
+    # his row.
     by_name = {sheet_name(m): m.player_id for m in roster}
+    members = {m.player_id: m for m in roster}
     seen = [by_name[str(c["C"])] for c in after.values() if c["C"]]
     assert sorted(seen) == sorted(m.player_id for m in roster)
     salary = {r.player_id: r.salary for r in rows if r.player_id}
@@ -742,6 +744,7 @@ def test_arranging_properties(
         if c["C"]:
             pid = by_name[str(c["C"])]
             assert c["F"] == salary[pid]
+            assert (c["D"], c["E"]) == (members[pid].position or None, members[pid].team or None)
             assert (n in ir_players) == (n > layout.last_row)
     for n, r in ir_players.items():
         assert by_name[str(after[n]["C"])] == r.player_id

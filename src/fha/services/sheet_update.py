@@ -686,9 +686,11 @@ async def _write_and_verify(
     deadline: float | None = None,
     before_post: BeforePost | None = None,
     on_send: Callable[[], None] | None = None,
+    exact: bool = False,
 ) -> WriteResult:
     """Send ``edits`` (one batch); after a lost answer, check the cell values alone
-    (``_landed``) and go on only if every new cell is there. Then ``settle``."""
+    (``_landed``, with ``exact`` salaries for an arrange) and go on only if every new
+    cell is there. Then ``settle``."""
     lost: UncertainWriteError | None = None
     try:
         if deadline is None and before_post is None and on_send is None:
@@ -724,7 +726,7 @@ async def _write_and_verify(
             log.warning("sheet update: %s; checking the tab", lost)
             try:
                 after = await read_league_sheet(repo, source, clock)
-                landed = _landed(after, tab, edits)
+                landed = _landed(after, tab, edits, exact=exact)
             except LeagueSheetError as e:
                 return WriteResult(
                     "unknown",
@@ -819,11 +821,14 @@ def _cell_values(rows: Sequence[TabRow], layout: TabLayout) -> dict[int, dict[st
     return values
 
 
-def _landed(sheet: ParsedSheet, tab: ParsedTab, edits: Sequence[CellEdit]) -> bool | None:
+def _landed(
+    sheet: ParsedSheet, tab: ParsedTab, edits: Sequence[CellEdit], *, exact: bool = False
+) -> bool | None:
     """After a lost answer, from the cell values alone (no matching, no binding
     writes; either kind of write): True if ``tab`` holds every new cell, False if it
     still holds every old one (not applied yet: Google may still apply it), None if
-    neither or unknown (the tab gone, recreated or unreadable)."""
+    neither or unknown (the tab gone, recreated or unreadable). ``exact``: compare
+    salaries as read, unrounded (``salary_exact``; an arrange), not rounded (a sync)."""
     after = next((t for t in sheet.tabs if t.name == tab.name), None)
     if (
         after is None
@@ -840,6 +845,10 @@ def _landed(sheet: ParsedSheet, tab: ParsedTab, edits: Sequence[CellEdit]) -> bo
         after, after.payroll_range, after.header_row, after.name_column, after.salary_column
     )
     values = _cell_values(tuple(_tab_row(r, "unmatched", None) for r in after.rows), layout)
+    if exact:
+        for r in after.rows:
+            if r.salary is not None:
+                values[r.row][layout.salary_column] = r.salary_exact
 
     def holds(row: int, column: str, value: object) -> bool:
         return column in values.get(row, {}) and values[row][column] == value

@@ -504,6 +504,16 @@ async def test_a_lost_answer_with_the_change_on_the_tab_is_a_write() -> None:
     assert {"player_id": "3", "how": "written"} in bindings.values()
 
 
+async def test_a_roster_sync_lost_answer_still_checks_rounded_salaries() -> None:
+    # unlike an arrange's, a sync's check rounds: $8,000,000.25 holds the $8,000,000 written
+    oettinger = s.Player("Oettinger, Jake", "G", "Dal", 8_000_000.25)
+    players = [*AFTER_ONE.players[:2], oettinger, *AFTER_ONE.players[3:]]
+    after = live(replace(AFTER_ONE, players=players), TAB_TWO)
+    result, _, _ = await confirm(BEFORE, after, writer=FakeLeagueSheetWriter(LOST))
+    assert result.message.startswith("Google's answer was lost, but the write went through. ")
+    assert_outcome(result, "written", attempted=7, applied="yes", payroll=16_400_000)
+
+
 async def test_a_lost_answer_with_the_tab_unchanged_is_not_called_a_failure() -> None:
     # Google may still be applying the batch: an unchanged tab proves nothing yet.
     result, _, repo = await confirm(BEFORE, BEFORE, writer=FakeLeagueSheetWriter(LOST))

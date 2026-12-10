@@ -615,6 +615,21 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
     claim that raised included (owner-conditional, so harmless if the claim never landed).
   - For TO-R2: `_still_claimed`'s deadline clause isn't tested on its own; the asyncio in-flight test doesn't pin
     its order (the `("sync", "sync", "write_in_progress")` case does).
+- **TO-F2a (done, `0dd553b`), accepted by team-lead:**
+  - `league_sheet.py`: `Bindings` (one read), `TabBinding(team_key, tab_rev)`, `load_bindings`, `tab_rev(doc, tab)`,
+    `holds(doc, tab, binding)`, `_update_bindings` (the one write helper; it carries the migration and reads the
+    legacy document before every update, a harmless extra read). `TabReport.tab_rev` and `.binding`.
+  - Row writers: `tab_reports` (per tab, the snapshot's binding); `confirm_row(..., binding)` raises "the tab's
+    binding changed: check it again"; `bind_written_rows(..., binding) -> bool` returns False with a log line and no
+    flag on the `WriteResult` (Google already has the change; the next page re-matches the rows by name);
+    `move_row_bindings(..., binding)`: a changed binding conflicts on every rebind key (`ordering_unverified`).
+  - `SheetUpdate.binding` is the report's binding (not in the digest). Arrange passes `update.sync.binding` (from
+    `tab_reports`' snapshot); TO-F2b's one snapshot replaces both reads. The Admin POST uses the binding of the
+    report it validated in the same request (`page_data` per POST); the form carries no `tab_rev`.
+  - Consent's `Identity.tab_rev` is the tab's; a stored consent record without `tab_rev` never holds.
+  - DECISIONS: "2026-12-10 — One bindings document". F6 text in the Repository and local JSON docstrings and SPEC §3.
+  - Known limit: an instance deployed before this change could write `row_bindings` once (lost) or bind a tab
+    without setting `tab_rev`; both clear on the next bind or confirm.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

@@ -14,7 +14,7 @@ from fha.storage import firestore as fs
 from fha.storage.factory import emulator_host, repository_from_env
 from fha.storage.firestore import FirestoreRepository, decode_document, decode_value, encode_value
 from fha.storage.local_json import LocalJsonRepository
-from fha.storage.repository import RepositoryError
+from fha.storage.repository import RepositoryConflictError, RepositoryError
 from tests.unit.storage.contract import EVERY_TYPE
 from tests.unit.test_google_auth import key_json
 
@@ -230,6 +230,73 @@ async def test_put_checks_the_document_before_sending() -> None:
     with pytest.raises(RepositoryError, match="not a finite number"):
         await repo(server).put("things", "a", {"v": float("nan")})
     assert server.requests == []
+
+
+def versioned(doc_id: str, fields: dict[str, Any], version: str) -> httpx.Response:
+    return ok([{"found": raw_doc(doc_id, fields) | {"updateTime": version}, "readTime": "x"}])
+
+
+async def test_a_versioned_get_returns_the_update_time_verbatim() -> None:
+    server = Server(versioned("a", {"v": {"integerValue": "3"}}, "2026-12-10T18:00:00.123456789Z"))
+    assert await repo(server).get_versioned("things", "a") == (
+        {"v": 3},
+        "2026-12-10T18:00:00.123456789Z",
+    )
+    assert server.body(0) == {"documents": [f"{NAME}/a"]}
+    assert await repo(Server(missing("a"))).get_versioned("things", "a") == (None, None)
+
+
+@pytest.mark.parametrize("version", [None, "", 5])
+async def test_a_versioned_get_refuses_a_document_without_an_update_time(version: Any) -> None:
+    fields = raw_doc("a", {}) | ({} if version is None else {"updateTime": version})
+    server = Server(ok([{"found": fields}]))
+    with pytest.raises(RepositoryError, match=r"^Firestore get things/a: no updateTime$"):
+        await repo(server).get_versioned("things", "a")
+
+
+@pytest.mark.parametrize(
+    ("version", "condition"),
+    [
+        ("2026-12-10T18:00:00.1Z", {"updateTime": "2026-12-10T18:00:00.1Z"}),
+        (None, {"exists": False}),
+    ],
+)
+async def test_a_conditional_put_is_an_update_write_with_a_precondition(
+    version: str | None, condition: dict[str, Any]
+) -> None:
+    server = Server(ok())
+    await repo(server).put_if("things", "a", {"v": 1}, version)
+    [request] = server.requests
+    assert str(request.url) == f"{BASE}:commit?prettyPrint=false"
+    assert server.body(0) == {
+        "writes": [
+            {
+                "update": {"name": f"{NAME}/a", "fields": {"v": {"integerValue": "1"}}},
+                "currentDocument": condition,
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "status"), [(400, "FAILED_PRECONDITION"), (409, "ALREADY_EXISTS")]
+)
+async def test_a_failed_precondition_is_a_conflict(code: int, status: str) -> None:
+    error = {"error": {"code": code, "status": status, "message": "on projects/secret"}}
+    with pytest.raises(RepositoryConflictError) as caught:
+        await repo(Server(httpx.Response(code, json=error))).put_if("things", "a", {}, None)
+    assert caught.value.detail == f"HTTP {code} {status}"
+
+
+async def test_other_errors_of_a_conditional_put_and_a_plain_put_are_not_conflicts() -> None:
+    denied = {"error": {"code": 403, "status": "PERMISSION_DENIED"}}
+    with pytest.raises(RepositoryError) as caught:
+        await repo(Server(httpx.Response(403, json=denied))).put_if("things", "a", {}, None)
+    assert type(caught.value) is RepositoryError
+    stale = {"error": {"code": 400, "status": "FAILED_PRECONDITION"}}
+    with pytest.raises(RepositoryError) as caught:
+        await repo(Server(httpx.Response(400, json=stale))).put("things", "a", {})
+    assert type(caught.value) is RepositoryError
 
 
 async def test_delete_is_one_delete_write() -> None:

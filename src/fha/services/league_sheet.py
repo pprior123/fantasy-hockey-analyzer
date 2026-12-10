@@ -10,17 +10,23 @@
 - ``TabReport`` is the discrepancy report: Yahoo roster players missing
   from the tab, tab rows not on the Yahoo roster, and a tab payroll that
   differs from the sum of its matched counted rows.
+
+The two bindings documents have competing writers (a page's automatic
+matches, the owner's confirms, the writer's own rows): each writer changes
+only its own keys of the current entries, by a compare-and-set
+(``update_document``; DECISIONS 2026-12-10), so none erases another's.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from fha.domain.matcher import Aliases, MatchResult, Query, Scope, Scored, Status, match
 from fha.domain.names import canonical_team
 from fha.services.clock import Clock
+from fha.services.documents import update_document
 from fha.services.free_agents import auto_how, candidates, row_key
 from fha.sources.league_sheet.models import ParsedSheet, ParsedTab, SheetRow
 from fha.sources.league_sheet.source import LeagueSheetSource
@@ -162,20 +168,25 @@ async def load_tab_bindings(repo: Repository) -> dict[str, str]:
 
 async def bind_tab(repo: Repository, tab: str, team_key: str | None) -> None:
     """Bind ``tab`` to a Yahoo team (``None`` unbinds). A team has at most one tab."""
-    bindings = await load_tab_bindings(repo)
-    if bindings.get(tab) == team_key:
-        return  # unchanged: keep the tab's row bindings (the owner's confirmations)
-    if team_key is None:
-        bindings.pop(tab, None)
-    else:
-        for other, bound in list(bindings.items()):
-            if bound == team_key and other != tab:
-                raise LeagueSheetServiceError(f"that team is already bound to tab {other!r}")
-        bindings[tab] = team_key
-    await repo.put(COLLECTION, TAB_BINDINGS, {"entries": bindings})
-    rows = await _entries(repo, ROW_BINDINGS)
-    if rows.pop(tab, None) is not None:  # rows were matched against the old roster
-        await repo.put(COLLECTION, ROW_BINDINGS, {"entries": rows})
+
+    def bind(bindings: dict[str, Any]) -> dict[str, Any] | None:
+        if bindings.get(tab) == team_key:
+            return None  # unchanged: keep the tab's row bindings (the owner's confirmations)
+        if team_key is None:
+            bindings.pop(tab, None)
+        else:
+            for other, bound in bindings.items():
+                if bound == team_key and other != tab:
+                    raise LeagueSheetServiceError(f"that team is already bound to tab {other!r}")
+            bindings[tab] = team_key
+        return bindings
+
+    def forget(rows: dict[str, Any]) -> dict[str, Any] | None:
+        # The tab's rows were matched against the old roster.
+        return rows if rows.pop(tab, None) is not None else None
+
+    if await _update_entries(repo, TAB_BINDINGS, bind):
+        await _update_entries(repo, ROW_BINDINGS, forget)
 
 
 def suggest_bindings(
@@ -341,25 +352,36 @@ def _contested(player: Player) -> MatchResult:
 async def tab_reports(
     repo: Repository, sheet: ParsedSheet, teams: Sequence[Team], aliases: Aliases
 ) -> list[TabReport]:
-    """Every tab's report; new automatic row matches are persisted (bind once)."""
+    """Every tab's report; new automatic row matches are persisted (bind once).
+
+    The matches are made against the bindings as read (the snapshot). Each new
+    one is saved only where the stored entry is still the snapshot's (absent
+    counts): an entry another writer changed meanwhile (an owner's confirm, a
+    move by the arranger) stands, and the next report re-matches that row."""
     tab_bindings = await load_tab_bindings(repo)
     row_bindings = await _entries(repo, ROW_BINDINGS)
     by_key = {t.team_key: t for t in teams}
     reports = []
-    changed = False
+    # (tab, row key) -> (the snapshot's entry, the new one)
+    new: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
     for tab in sheet.tabs:
         team = by_key.get(tab_bindings.get(tab.name, ""))
-        bound = dict(row_bindings.get(tab.name, {}))
+        bound = row_bindings.get(tab.name, {})
         report = match_tab(tab, team, aliases, bound, sheet.cap)
         for m in report.rows:
-            if m.player_id is not None and bound.get(m.key, {}).get("player_id") != m.player_id:
-                bound[m.key] = {"player_id": m.player_id, "how": m.how}
-                changed = True
-        if bound:
-            row_bindings[tab.name] = bound
+            seen = bound.get(m.key)
+            if m.player_id is not None and (seen or {}).get("player_id") != m.player_id:
+                new[(tab.name, m.key)] = (seen, {"player_id": m.player_id, "how": m.how})
         reports.append(report)
-    if changed:
-        await repo.put(COLLECTION, ROW_BINDINGS, {"entries": row_bindings})
+
+    def save(rows: dict[str, Any]) -> dict[str, Any] | None:
+        kept = {k: e for k, (seen, e) in new.items() if rows.get(k[0], {}).get(k[1]) == seen}
+        for (tab, key), entry in kept.items():  # each unchanged since the snapshot
+            rows.setdefault(tab, {})[key] = entry
+        return rows if kept else None
+
+    if new:
+        await _update_entries(repo, ROW_BINDINGS, save)
     return reports
 
 
@@ -367,9 +389,12 @@ async def confirm_row(repo: Repository, tab: str, key: str, player_id: str) -> N
     """The owner binds a sheet row to a roster player (match review)."""
     if tab not in await load_tab_bindings(repo):
         raise LeagueSheetServiceError(f"tab {tab!r} isn't bound to a team yet")
-    rows = await _entries(repo, ROW_BINDINGS)
-    rows.setdefault(tab, {})[key] = {"player_id": player_id, "how": "confirmed"}
-    await repo.put(COLLECTION, ROW_BINDINGS, {"entries": rows})
+
+    def confirm(rows: dict[str, Any]) -> dict[str, Any]:
+        rows.setdefault(tab, {})[key] = {"player_id": player_id, "how": "confirmed"}
+        return rows
+
+    await _update_entries(repo, ROW_BINDINGS, confirm)
 
 
 async def bind_written_rows(repo: Repository, tab: str, rows: Mapping[str, str]) -> None:
@@ -377,11 +402,14 @@ async def bind_written_rows(repo: Repository, tab: str, rows: Mapping[str, str])
     are never re-matched by name (SPEC §4a "Writing")."""
     if not rows:
         return
-    entries = await _entries(repo, ROW_BINDINGS)
-    bound = entries.setdefault(tab, {})
-    for key, player_id in rows.items():
-        bound[key] = {"player_id": player_id, "how": "written"}
-    await repo.put(COLLECTION, ROW_BINDINGS, {"entries": entries})
+
+    def bind(entries: dict[str, Any]) -> dict[str, Any]:
+        bound = entries.setdefault(tab, {})
+        for key, player_id in rows.items():
+            bound[key] = {"player_id": player_id, "how": "written"}
+        return entries
+
+    await _update_entries(repo, ROW_BINDINGS, bind)
 
 
 async def load_row_bindings(repo: Repository, tab: str) -> dict[str, str]:
@@ -427,3 +455,17 @@ def _query(row: SheetRow) -> Query:
 async def _entries(repo: Repository, doc_id: str) -> dict[str, Any]:
     doc = await repo.get(COLLECTION, doc_id)
     return dict(doc["entries"]) if doc is not None else {}
+
+
+async def _update_entries(
+    repo: Repository, doc_id: str, change: Callable[[dict[str, Any]], dict[str, Any] | None]
+) -> bool:
+    """Change one bindings document's entries by a compare-and-set (``update_document``):
+    ``change`` gets the current entries (a copy) and returns the new ones, or None
+    for no write. True if it wrote."""
+
+    def apply(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+        entries = change(dict(doc["entries"]) if doc is not None else {})
+        return None if entries is None else {**(doc or {}), "entries": entries}
+
+    return await update_document(repo, COLLECTION, doc_id, apply)

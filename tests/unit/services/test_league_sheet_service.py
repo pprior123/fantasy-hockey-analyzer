@@ -1,6 +1,7 @@
 """The league sheet in the app: store, bind tabs, match rows in roster scope, report."""
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
@@ -412,3 +413,141 @@ async def test_rows_the_app_wrote_are_bound_and_nothing_bound_writes_nothing() -
     await bind_written_rows(repo, "Pinecone", {"knight ada|F": "1"})
     doc = await repo.get(COLLECTION, ROW_BINDINGS)
     assert doc == {"entries": {"Pinecone": {"knight ada|F": {"player_id": "1", "how": "written"}}}}
+
+
+# ---------------------------------------------------------------- competing binding writers
+
+
+class Interleaved(InMemoryRepository):
+    """Runs ``between`` once: right after the page's first read of the row bindings
+    (``at="read"``), or just before its conditional write of them (``at="write"``)."""
+
+    def __init__(self, at: str) -> None:
+        super().__init__()
+        self.at = at
+        self.between: Callable[[], Awaitable[None]] | None = None
+
+    async def _run(self) -> None:
+        if self.between is not None:
+            hook, self.between = self.between, None
+            await hook()
+
+    async def get(self, collection: str, doc_id: str) -> Any:
+        doc = await super().get(collection, doc_id)
+        if self.at == "read" and doc_id == "row_bindings":
+            await self._run()
+        return doc
+
+    async def put_if(self, collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        if self.at == "write" and doc_id == "row_bindings":
+            await self._run()
+        await super().put_if(collection, doc_id, doc, version)
+
+
+async def row_entries(repo: InMemoryRepository) -> dict[str, Any]:
+    stored = await repo.get(COLLECTION, "row_bindings")
+    assert stored is not None
+    return dict(stored["entries"])
+
+
+@pytest.mark.parametrize("at", ["read", "write"])
+async def test_a_confirm_while_a_page_matches_survives_the_page_saving_its_matches(
+    at: str,
+) -> None:
+    """TO-P4: the page reads the old bindings, the owner's confirm commits, then
+    the page saves its new (unrelated) automatic matches; the confirm stands."""
+    repo = Interleaved(at)
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    await bind_tab(repo, "Maple", TWO.team_key)
+
+    async def owner_confirms() -> None:
+        await confirm_row(repo, "Pinecone", "oetterger|G", "3")
+
+    repo.between = owner_confirms
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    assert repo.between is None  # the competing write did run in between
+    entries = await row_entries(repo)
+    assert entries["Pinecone"]["oetterger|G"] == {"player_id": "3", "how": "confirmed"}
+    assert entries["Pinecone"]["ada knight|F"] == {"player_id": "1", "how": "auto:exact"}
+    assert entries["Maple"]["dee hill|F"] == {"player_id": "11", "how": "auto:exact"}
+
+
+@pytest.mark.parametrize("at", ["read", "write"])
+async def test_a_page_never_overwrites_an_entry_changed_since_its_read(at: str) -> None:
+    """The page's new match for a row stands only where the stored entry is still
+    what the page matched against: an entry the owner changed meanwhile stays."""
+    repo = Interleaved(at)
+    await bind_tab(repo, "Maple", TWO.team_key)
+    await confirm_row(repo, "Maple", "dee hill|F", "999")  # left the roster: re-matched
+
+    async def owner_confirms_again() -> None:
+        await confirm_row(repo, "Maple", "dee hill|F", "12")
+
+    repo.between = owner_confirms_again
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    entries = await row_entries(repo)
+    assert entries["Maple"]["dee hill|F"] == {"player_id": "12", "how": "confirmed"}
+    assert entries["Maple"]["eve moss|D"] == {"player_id": "12", "how": "auto:normalized"}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_a_page_never_resurrects_a_key_moved_since_its_read(stale: bool) -> None:
+    """The arranger moves player 11 from key K to K' while a page (matching the
+    older stored sheet, still at K) saves other matches: K stays absent. With a
+    stale binding at K, the page's new match for K is skipped too."""
+    repo = Interleaved("read")
+    await bind_tab(repo, "Maple", TWO.team_key)
+    if stale:
+        await confirm_row(repo, "Maple", "dee hill|F", "999")
+    else:
+        await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)  # K -> 11
+    await bind_tab(repo, "Pinecone", ONE.team_key)  # so the page has new matches to save
+
+    async def arranger_moves() -> None:
+        entries = await row_entries(repo)
+        maple = dict(entries["Maple"])
+        maple["hill dee|F"] = {"player_id": "11", "how": "rebound"}
+        del maple["dee hill|F"]
+        await repo.put(COLLECTION, "row_bindings", {"entries": entries | {"Maple": maple}})
+
+    repo.between = arranger_moves
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    entries = await row_entries(repo)
+    assert "dee hill|F" not in entries["Maple"]
+    assert entries["Maple"]["hill dee|F"]["player_id"] == "11"
+    assert entries["Pinecone"]["ada knight|F"] == {"player_id": "1", "how": "auto:exact"}
+
+
+async def test_binding_a_tab_meanwhile_is_kept_and_a_taken_team_is_refused_on_fresh_entries() -> (
+    None
+):
+    from fha.services.league_sheet import TAB_BINDINGS
+
+    class Racing(InMemoryRepository):
+        between: Callable[[], Awaitable[None]] | None = None
+
+        async def put_if(self, collection: str, doc_id: str, doc: Any, version: Any) -> None:
+            if doc_id == TAB_BINDINGS and self.between is not None:
+                hook, self.between = self.between, None
+                await hook()
+            await super().put_if(collection, doc_id, doc, version)
+
+    repo = Racing()
+
+    async def other_binds() -> None:
+        await bind_tab(repo, "Maple", TWO.team_key)
+
+    repo.between = other_binds
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    assert await load_tab_bindings(repo) == {"Pinecone": ONE.team_key, "Maple": TWO.team_key}
+
+    await bind_tab(repo, "Pinecone", None)  # team ONE is free when Maple reads
+
+    async def other_takes_the_team() -> None:
+        await bind_tab(repo, "Other", ONE.team_key)
+
+    repo.between = other_takes_the_team
+    with pytest.raises(LeagueSheetServiceError, match="already bound to tab 'Other'"):
+        await bind_tab(repo, "Maple", ONE.team_key)
+    assert repo.between is None
+    assert await load_tab_bindings(repo) == {"Maple": TWO.team_key, "Other": ONE.team_key}

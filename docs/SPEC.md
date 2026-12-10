@@ -150,7 +150,9 @@ tests:
   impl: PuckPedia CSV. (PuckPedia has a paid private API; a future impl may
   slot in here.)
 - `Repository` — players, stats cache + timestamp, salaries, name bindings,
-  aliases, Yahoo tokens, config, NHL schedules by date.
+  aliases, Yahoo tokens, config, NHL schedules by date. A versioned read and
+  a conditional put make a compare-and-set for documents with competing
+  writers (the league sheet's bindings; DECISIONS 2026-12-10).
 - `Clock` — injectable, so cache-TTL logic is testable.
 
 ## 4. Data sources

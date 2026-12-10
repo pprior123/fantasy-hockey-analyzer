@@ -9,7 +9,13 @@ from typing import Any
 
 import pytest
 
-from fha.storage.repository import MAX_BATCH, MAX_DOCUMENT_BYTES, Repository, RepositoryError
+from fha.storage.repository import (
+    MAX_BATCH,
+    MAX_DOCUMENT_BYTES,
+    Repository,
+    RepositoryConflictError,
+    RepositoryError,
+)
 
 EVERY_TYPE: dict[str, Any] = {
     "none": None,
@@ -170,3 +176,66 @@ class RepositoryContract:
             await repo.put("things", "é" * 751, {"v": 1})
         await repo.put("things", "é" * 750, {"v": 1})  # exactly 1500 bytes is fine
         assert list(await repo.all("things")) == ["é" * 750]
+
+    # ------------------------------------------------ versioned read, conditional put
+
+    async def test_a_missing_document_has_no_version(self, repo: Repository) -> None:
+        assert await repo.get_versioned("things", "nope") == (None, None)
+
+    async def test_a_versioned_read_returns_the_document(self, repo: Repository) -> None:
+        await repo.put("things", "a", {"v": 1})
+        doc, version = await repo.get_versioned("things", "a")
+        assert doc == {"v": 1}
+        assert isinstance(version, str)
+        assert version
+
+    async def test_a_conditional_put_on_an_unchanged_document_writes(
+        self, repo: Repository
+    ) -> None:
+        await repo.put("things", "a", {"v": 1})
+        _, version = await repo.get_versioned("things", "a")
+        await repo.put_if("things", "a", {"v": 2}, version)
+        doc, after = await repo.get_versioned("things", "a")
+        assert doc == {"v": 2}
+        assert after != version  # and the next compare-and-set needs the new version
+        with pytest.raises(RepositoryConflictError):
+            await repo.put_if("things", "a", {"v": 3}, version)
+        assert await repo.get("things", "a") == {"v": 2}
+
+    async def test_a_conditional_put_creates_a_document_still_missing(
+        self, repo: Repository
+    ) -> None:
+        _, version = await repo.get_versioned("things", "a")
+        await repo.put_if("things", "a", {"v": 1}, version)
+        assert await repo.get("things", "a") == {"v": 1}
+
+    async def test_a_document_changed_since_the_read_is_a_conflict(self, repo: Repository) -> None:
+        await repo.put("things", "a", {"v": 1})
+        _, version = await repo.get_versioned("things", "a")
+        await repo.put("things", "a", {"v": "competing"})
+        with pytest.raises(RepositoryConflictError):
+            await repo.put_if("things", "a", {"v": 2}, version)
+        assert await repo.get("things", "a") == {"v": "competing"}
+
+    async def test_a_document_created_since_the_read_is_a_conflict(self, repo: Repository) -> None:
+        _, version = await repo.get_versioned("things", "a")
+        await repo.put("things", "a", {"v": "competing"})
+        with pytest.raises(RepositoryConflictError):
+            await repo.put_if("things", "a", {"v": 1}, version)
+        assert await repo.get("things", "a") == {"v": "competing"}
+
+    async def test_a_document_deleted_since_the_read_is_a_conflict(self, repo: Repository) -> None:
+        await repo.put("things", "a", {"v": 1})
+        _, version = await repo.get_versioned("things", "a")
+        await repo.delete("things", "a")
+        with pytest.raises(RepositoryConflictError):
+            await repo.put_if("things", "a", {"v": 2}, version)
+        assert await repo.get("things", "a") is None
+
+    async def test_a_conflict_is_a_repository_error(self) -> None:
+        assert issubclass(RepositoryConflictError, RepositoryError)
+
+    async def test_a_conditional_put_checks_the_document(self, repo: Repository) -> None:
+        with pytest.raises(RepositoryError, match="finite"):
+            await repo.put_if("things", "a", {"v": float("nan")}, None)
+        assert await repo.get("things", "a") is None

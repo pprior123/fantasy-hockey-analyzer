@@ -3115,3 +3115,54 @@ phase (TO-6) enables arranging once the implementation review approves.
 **Alternatives.** Moving whole rows with the Sheets API (keeps references to a
 player's row pointing at him, but moves cells the app must never touch; ruled
 out by the plan, §0.1); keeping arranging off (the owner asked for it).
+
+## 2026-12-10 — The sheet's bindings are written by compare-and-set
+
+**What.** The Repository gains a versioned read (`get_versioned`) and a
+conditional put (`put_if`), which raises `RepositoryConflictError` when the
+document changed, appeared or went away since that read. Firestore: the version
+is `batchGet`'s `updateTime`, echoed verbatim, and `put_if` is the commit
+write with a `currentDocument` precondition (`updateTime`, or `exists: false`).
+The emulator refuses a stale write with `FAILED_PRECONDITION` (changed or
+deleted) or `ALREADY_EXISTS` (created); only those two, and only on a
+conditional write, map to the conflict. In memory: a per-document counter
+that a delete keeps. Local JSON: a hash of the document's content, so the
+file's format is unchanged and two processes on one file see each other's
+writes. A rewrite with the same content then keeps its version, which is
+harmless: the change applies to exactly the content it read. `put` is unchanged
+for every other document.
+
+`services.documents.update_document` reads with the version, applies the
+caller's change to what it read, and writes on that version; on a conflict it
+re-reads and re-applies, up to 4 tries, then raises with nothing written. A
+change that returns nothing, or the same document, writes nothing. Every writer
+of the `row_bindings` and `tab_bindings` documents uses it, changing only its
+own keys: `bind_tab` (both documents, the one-tab-per-team check on fresh
+entries), `confirm_row`, `bind_written_rows`, and `tab_reports`.
+
+`tab_reports` still matches against the bindings it read (the snapshot). It
+saves a new match for a row only where the stored entry is still the
+snapshot's (absent equals absent). An entry another writer changed meanwhile
+stands, and the next report re-matches that row. A binding to a player who
+left the roster is still replaced, since it is unchanged since the snapshot.
+
+**Why.** `put` replaces the whole document. `tab_reports` wrote back the whole
+row-bindings document from a snapshot taken before matching, so an Admin
+confirm (today) or an arrange's rebinds (TO-3b) that landed in between were
+erased (quality-mgr TO-P4 F1). Two binding writers may race, so the write has
+to be conditional in storage; a check in one writer alone can't stop the others.
+
+**Alternatives.**
+- Re-matching on the fresh entries inside the update. Rejected by team-lead:
+  the page matches the stored sheet, which can be older than an arrange, and it
+  would re-bind a key the arranger just moved away from (resurrection).
+- Only adding where the current entry is unbound or holds the same player. This
+  breaks the rule that a binding to a player who left the roster is re-matched.
+- A Firestore transaction (`batchGet` with `newTransaction`, then `commit`):
+  the same two calls, but it holds a lock on the document while the change is
+  applied and needs a rollback on every failure path; the precondition is
+  stateless, and the local backends can copy it.
+- Field-level merge writes (`updateMask` per key): a mask merges one key
+  without erasing the others, but it can't make that key's write depend on its
+  old value, and the local backends would need the same merge.
+- A lock document, which a crashed serverless instance can leave held.

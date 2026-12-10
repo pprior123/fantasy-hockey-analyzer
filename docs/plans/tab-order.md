@@ -529,6 +529,19 @@ block merging PR #36, not only enabling.
   - **For TO-4a:** `write_arrange` checks neither `ARRANGE_ENABLED` nor the digest; TO-4a's confirm service does,
     in `before_write`. TO-4a also adds the consent re-check between the read-back and persisting the rebinds (§0.6:
     "only while consent's identities still hold").
+- **TO-4a (done, `6cb9b3b`), accepted by team-lead:** `services/sheet_tidy.py` (`preview_tidy`, `confirm_tidy`,
+  `keep_in_order`, `consent_holds`, `withdraw_consent`).
+  - Consent is one record, `arrange_consent` in the tab-bindings document, saved by one conditional update that
+    re-checks the binding. Its `binding_rev` is the document-wide counter for now; TO-F2 switches it to the tab's
+    `tab_rev` (§0.9).
+  - The digest also covers the changes, refusals, payroll and problem, so a refused plan can't hash like a clean one.
+  - Result codes (key on the code, never on `ok`): `binding_changed` and `consent_unsaved` (written, cells verified,
+    no consent), `arrange_off`, `problem_identity` (preview), `tab_changed` (digest mismatch).
+  - A confirm whose re-read is already arranged returns `up_to_date` and saves no consent: TO-4b offers "Keep in
+    order" there. `withdraw_consent` and `consent_holds` work with the flag off; the rest refuse.
+  - The services take `spreadsheet_id` (TO-4b passes `LEAGUE_SHEET_ID`); only its hash is stored.
+  - Untested branches (TO-F2 adds tests): the storage-error branches of the consent save and `keep_in_order`, and
+    `keep_in_order`'s consent update losing a race.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

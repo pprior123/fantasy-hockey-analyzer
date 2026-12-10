@@ -211,19 +211,23 @@ def oracle(
     add: LineupPlayer,
     add_days: frozenset[int],
     drop: str | None,
-) -> tuple[int, int, list[tuple[int, int]]]:
-    """The direct re-solve: the swap's gain, the add's starts, and each start's lineup."""
+) -> tuple[int, int, list[tuple[int, int]], int]:
+    """The direct re-solve: the swap's gain, the add's starts, each start's lineup, and the
+    team's net starts (with the swap minus without it, over every day)."""
     gain = 0
     starts = 0
+    net_starts = 0
     with_add = []
     for i, (day, day_slots) in enumerate(zip(days, per_day(slots, len(days)), strict=True)):
         rest = [pl for pl in day if pl.player_id != drop]
         after = best_lineup([*rest, add] if i in add_days else rest, day_slots)
-        gain += after.value - best_lineup(day, day_slots).value
+        now = best_lineup(day, day_slots)
+        gain += after.value - now.value
+        net_starts += after.starts - now.starts
         if add.player_id in after.assignment:
             starts += 1
             with_add.append((after.value, after.starts))
-    return gain, starts, with_add
+    return gain, starts, with_add, net_starts
 
 
 def check_against_oracle(
@@ -234,8 +238,9 @@ def check_against_oracle(
     drop: str | None,
 ) -> SwapGain:
     result = week_gain(days, slots, add, add_days, drop)
-    gain, starts, with_add = oracle(days, slots, add, add_days, drop)
+    gain, starts, with_add, net_starts = oracle(days, slots, add, add_days, drop)
     assert result.gain == gain
+    assert result.net_starts == net_starts
     assert result.starts == starts
     assert len(result.filled) == starts
     assert [d for d, _ in result.filled] == sorted(d for d, _ in result.filled)
@@ -288,7 +293,48 @@ def test_an_add_with_no_games_gains_nothing_without_a_drop() -> None:
     slots = {"C": 1}
     days = [[p("c1", "C", 0.6)], []]
     result = week_gain(days, slots, p("c2", "C", 0.9), frozenset(), None)
-    assert result == SwapGain(0, 0, ())
+    assert result == SwapGain(0, 0, (), 0)
+
+
+def test_worked_example_a_two_of_two_nets_zero_starts() -> None:
+    """plans/net-starts.md §0 A: the add starts both days but benches B, so the team's
+    starts don't change."""
+    slots = {"D": 2}
+    day = [p("a", "D", 0.6), p("b", "D", 0.4), p("c", "D", 0.3)]
+    result = check_against_oracle([day, day], slots, p("x", "D", 0.5), frozenset({0, 1}), "c")
+    assert result.gain == 2 * (units(0.5) - units(0.4))  # Week + 0.20
+    assert result.starts == 2
+    assert result.net_starts == 0
+
+
+def test_worked_example_b_a_positive_gain_with_a_negative_net() -> None:
+    """plans/net-starts.md §0 B: the add plays Mon only; the drop played all three days."""
+    slots = {"D": 2}
+    day = [p("a", "D", 0.6), p("c", "D", 0.1)]
+    result = check_against_oracle([day, day, day], slots, p("x", "D", 0.5), frozenset({0}), "c")
+    assert result.gain == units(0.5) - 3 * units(0.1)  # Week + 0.20
+    assert result.gain > 0
+    assert result.starts == 1
+    assert result.net_starts == -2
+
+
+def test_an_open_spot_nets_the_adds_starts_less_any_starter_he_benches() -> None:
+    """plans/net-starts.md §0 C: no drop. Into an empty slot every start is net; taking a
+    starter's slot nets nothing."""
+    slots = {"C": 1, "D": 1}
+    days = [[p("c1", "C", 0.6)], [p("c1", "C", 0.6)], []]
+    filler = check_against_oracle(days, slots, p("d", "D", 0.4), frozenset({0, 1, 2}), None)
+    assert (filler.starts, filler.net_starts) == (3, 3)
+    center = check_against_oracle(days, slots, p("c", "C", 0.9), frozenset({0, 1, 2}), None)
+    assert (center.starts, center.net_starts) == (3, 1)  # benches c1 on days 0 and 1
+
+
+def test_net_starts_counts_a_day_the_drop_plays_and_the_add_has_no_game() -> None:
+    slots = {"C": 1, "D": 1}
+    day = [p("c1", "C", 0.6), p("d1", "D", 0.3)]
+    result = check_against_oracle([day, day], slots, p("d2", "D", 0.4), frozenset({0}), "d1")
+    assert result.starts == 1
+    assert result.net_starts == -1  # day 0: d2 for d1 (0); day 1: d1's start is lost (-1)
 
 
 def test_a_zero_value_add_into_an_empty_slot_starts() -> None:

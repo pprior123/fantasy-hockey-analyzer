@@ -672,7 +672,7 @@ def test_a_started_drop_removes_today_from_the_adds_days() -> None:
     days = playing({"NYR"}, {"NYR"})  # today and tomorrow
     gains = replace_gains(view, b, [x], days, today=WORKED_TODAY)
     # Tomorrow only (BOS has no game then, so dropping b costs nothing).
-    assert gains["x"] == SwapGain(units(0.60), 1, ((1, "C"),))
+    assert gains["x"] == SwapGain(units(0.60), 1, ((1, "C"),), 1)
     assert games(x, days, today=WORKED_TODAY, drop=b) == 1
     assert games(x, days, today=WORKED_TODAY, drop=d) == 2
     assert games(x, days, today=WORKED_TODAY) == 2
@@ -680,7 +680,7 @@ def test_a_started_drop_removes_today_from_the_adds_days() -> None:
     only_today = playing({"NYR"})
     assert add_candidates(view, only_today, today=WORKED_TODAY, drop=b) == []
     assert add_candidates(view, only_today, today=WORKED_TODAY, drop=d) == [x]
-    assert replace_gains(view, b, [x], only_today, today=WORKED_TODAY)["x"] == SwapGain(0, 0, ())
+    assert replace_gains(view, b, [x], only_today, today=WORKED_TODAY)["x"] == SwapGain(0, 0, (), 0)
 
 
 def test_suggest_shows_the_started_drops_games_as_starts_m() -> None:

@@ -593,8 +593,9 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
     re-checks the binding. Its `binding_rev` is the document-wide counter for now; TO-F2a switches it to the tab's
     `tab_rev` (§0.9).
   - The digest also covers the changes, refusals, payroll and problem, so a refused plan can't hash like a clean one.
-  - Result codes (key on the code, never on `ok`): `binding_changed` and `consent_unsaved` (written, cells verified,
-    no consent), `arrange_off`, `problem_identity` (preview), `tab_changed` (digest mismatch).
+  - Result codes (key on the code, never on `ok`): `binding_changed` (written, cells verified, no consent),
+    `arrange_off`, `problem_identity` (preview), `tab_changed` (digest mismatch). **Since TO-F2b** consent is saved in
+    the rebinds' update, so `consent_unsaved` is gone: a binding change there is `ordering_unverified`.
   - A confirm whose re-read is already arranged returns `up_to_date` and saves no consent: TO-4b offers "Keep in
     order" there. `withdraw_consent` and `consent_holds` work with the flag off; the rest refuse.
   - The services take `spreadsheet_id` (TO-4b passes `LEAGUE_SHEET_ID`); only its hash is stored.
@@ -630,6 +631,23 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
   - DECISIONS: "2026-12-10 — One bindings document". F6 text in the Repository and local JSON docstrings and SPEC §3.
   - Known limit: an instance deployed before this change could write `row_bindings` once (lost) or bind a tab
     without setting `tab_rev`; both clear on the next bind or confirm.
+- **TO-F2b (done, `f86054e`), accepted by team-lead:**
+  - `prepare_arrange` reads the bindings document once, after the sheet, and matches with `match_reports`, saving
+    nothing. `ArrangeUpdate.finals` maps each matched player's final key to the planned player (derived in the
+    service; `domain/` untouched). `Bindings.entries(tab)` replaces `load_row_binding_entries` (removed).
+  - `move_row_bindings(..., finals=, also=)` always runs its update; with no rebinds and no `also` it checks and
+    writes nothing. A changed binding conflicts on every rebind and final key (or the tab's name when there are none).
+  - Consent is saved by `also` in that same update, for the zero-edit "Keep in order" **and** for "Tidy and keep in
+    order", so it lands only on a full success. Consent's identity comes from the snapshot's binding
+    (`update.sync.binding`). `confirm_tidy`'s `before_write` keeps one fresh `holds` read as a pre-write guard.
+  - F3 as §0.9: the displaced-entry delete is gated like the save (`holds` plus an unchanged entry).
+  - SPEC §6 gets one sentence on the once-per-tab rule; DECISIONS "2026-12-10 — Arrange bindings: one snapshot,
+    every final key, once per tab (TO-F2b)".
+  - Fails safe, accepted: a page auto-saving the planned player at a final key the snapshot had absent, during the
+    write, makes the arrange "ordering unverified" (only the three §0.9 cases pass). Rare, and the cells are already
+    right; TO-R2 may say whether to allow the planned player under any `how`.
+  - The live-path test `test_a_page_never_overwrites_an_entry_changed_since_its_read` now asserts the suppressed key
+    is absent (the once-per-tab rule).
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

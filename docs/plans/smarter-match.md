@@ -1,6 +1,6 @@
 # Plan: smarter match suggestions for league-sheet rows
 
-Status: **draft**, 2026-12-10, waiting for quality-mgr's plan review (SM-P1). The owner needs no review of plans.
+Status: **approved**, 2026-12-10, after quality-mgr's plan review (SM-P1: ready with changes, 5 findings, all accepted; triage in §4). The owner needs no review of plans.
 
 ## The request
 
@@ -51,7 +51,14 @@ player from their roster".
      - **initial + surname:** a row whose first name is one letter ("J. Smith", "Smith, J.", "J Smith") scores 90
        against a player with that initial whose surname matches. A surname "matches" at `fuzz.ratio >= 85` on the
        normalized surnames, so small typos still count.
-   - **Position, +10 / +4 / -10.** The row's position cell is split into codes (C, LW, RW, D, G).
+   - **Position, +10 / +4 / -10.** The row's position cell is split into **codes** by a new mapping in the scorer.
+     Today's `position_group` behaviour is left unchanged (SM-P1 F5).
+     - Codes: `C`, `LW`, `L` → LW, `RW`, `R` → RW, `D`, `G`. Words map too: "Center", "Left Wing", "Right Wing",
+       "Defense" / "Defence" / "Defenseman", "Goalie" / "Goaltender".
+     - Tokens are split on any non-letter, so `C,LW`, `_LW`, `L/RW` and `LW-RW` all split.
+     - Group-only tags (`F`, `W`, "Forward", "Wing") give a group, no codes.
+     - Unknown tokens are ignored. A cell with codes in two groups (`C/D`) has a mixed group: no group bonus or
+       penalty.
      - Overlap with the player's Yahoo **eligible positions** gives +10, reason `LW ✓`.
      - The same F/D/G group only gives +4.
      - A contradicting group (both known, different) gives -10, reason `pos ✗`.
@@ -65,28 +72,52 @@ player from their roster".
    The rank is the total descending, then the name score, then name and ID (stable). Reasons read in order, e.g.
    `LW ✓ · TOR ✓ · name 68` or `pos ✗ · team ≠ · name 81 · on row 12`. Weights and bars are constants in the
    module, recorded in DECISIONS.
-4. **"Obviously not on their roster": a stale-row hint** (owner's addendum).
-   - A second pure function, `stale_hint(query, others, aliases) -> Candidate | None`. It runs today's cascade
-     (`match`, `Scope.POOL`, so no surname step) over the league's other players: every other fantasy team's roster
-     and the snapshot's available players (`LeagueSnapshot.available`). It returns the player only on
-     `Status.MATCHED` (a unique exact or normalized name, team-checked where the row has a team).
-   - It is shown only when **no roster suggestion has a name score of 90 or more**. A near-exact roster name always
-     wins.
-   - The review then leads with: "Looks like **Bob Smith**, now on **Team X** (or: a free agent): a stale row". The
-     3 roster suggestions and the chooser are still listed below.
+4. **"Obviously not on their roster": a stale-row hint** (owner's addendum; SM-P1 F1, F2).
+   - A pure `stale_hint(query, others, roster_best_name) -> Outside | None`.
+   - **The lookup** is its own exact and normalized name lookup, not `match`, so no fuzzy candidates are scored
+     (F4). It finds the players in `others` whose `name_keys` intersect the row's (aliases applied, as in `match`).
+     - **The team:** when the row's team is known (canonical), only players with that canonical NHL team count.
+       When it is unknown or blank, every name hit counts.
+     - **The result:** exactly one hit gives the hint. Zero hits, or two or more, give none, with no position
+       tie-break: the hint must be plain.
+   - **The gate (F2):** the hint shows only when **no player on the whole roster** has a name score of 90 or more.
+     `roster_best_name` is the full roster's maximum name score from `suggest`'s scoring, not the top 3's.
+   - **`others` (F2):** built in the service from every other fantasy team's roster, then `snapshot.available`.
+     - It excludes every ID on the bound team's roster, and is deduplicated by player ID with roster data first (as
+       `LeagueSnapshot.pool` does, `yahoo/models.py:159`).
+     - Each entry is `Outside(candidate, owner)`. `owner` is the fantasy team's name, or None for an available
+       player. It is kept separate from the candidate's NHL team.
+   - **The text:** "Looks like **Bob Smith** (TOR), on **Team X**: a stale row", or "…, available in Yahoo: a stale
+     row". "Available", not "free agent": the pool includes waivers. The 3 roster suggestions and the chooser are
+     still listed below.
    - It is a display hint only: never a binding, never a confirm button (the confirm endpoint accepts roster players
      only).
-5. **Admin review** (`admin.html` discrepancies section):
-   - up to 3 suggestion buttons, each "Name · Pos · reasons";
-   - the hint line when present;
-   - a **Choose from roster** form: a `<select>` of every roster player, sorted by name, each "Name · Pos · Team",
-     with "(on row N)" for matched ones. It posts to the same confirm endpoint, which already checks roster
-     membership. A native select type-aheads on a phone.
-6. **Where it runs.** `match_tab` keeps the cascade per row. A second pass after the collision check fills
-   `RowMatch.suggestions` and `RowMatch.hint` for every row without a player. `tab_reports` gains an `others`
-   argument, supplied by its two callers (`league_view.py:302`, `services/sheet_update.py:92`) from the snapshot.
-   - On the owner's own tab, the writer's statuses don't change (§0.1), so `plan_update` is unaffected.
-   - The sheet update page doesn't render suggestions; review stays on Admin.
+5. **Admin review** (`admin.html` discrepancies section; SM-P1 F3):
+   - **Which rows.** Suggestions, the hint and the chooser appear only for **review-eligible rows**: unmatched rows
+     with a name that are counted, or inside the IR block (`in_ir_block`). This is the writer's filter
+     (`services/sheet_update.py:141`).
+     - A nameless salary or buyout line gets none.
+     - An IR-labelled row outside the block isn't listed at all: it may be a contact line.
+     - One helper, `review_rows(report)`, decides this for both the page and the confirm endpoint. The endpoint
+       refuses a key that isn't review-eligible, and still accepts any player on the roster for an eligible row.
+   - **What shows** for each eligible row:
+     - up to 3 suggestion buttons, each "Name · Pos · reasons";
+     - the hint line when present;
+     - a **Choose from roster** form: a `<select>` of every player on the roster, sorted by name, each "Name · Pos ·
+       Team", with "(on row N)" for matched ones. It posts to the same confirm endpoint, which already checks the
+       player is on the roster. A native select type-aheads on a phone.
+
+     All values are rendered through autoescaped interpolation.
+6. **Where it runs: Admin only (SM-P1 F4).** `match_tab`, `tab_reports`, their signatures and their two
+   non-Admin callers (`league_view.py:302`, `services/sheet_update.py:92`) are unchanged. Page loads and the sheet
+   writer's pre-check, plan and read-back pay nothing.
+   - The Admin route decorates its existing reports: for each review-eligible row it calls `suggest` with that
+     tab's roster and the **taken** map, built from the surviving post-collision matches (`RowMatch.player_id`),
+     then `stale_hint`.
+   - The result goes in an Admin-only view model (`ReviewRow(match, suggestions, hint)`); `RowMatch` itself is
+     untouched.
+   - Nothing is persisted: the writer's statuses, `how` and the stored bindings stay as they are. A test pins that
+     rendering Admin changes no binding.
 
 ### Worked example
 
@@ -99,10 +130,11 @@ Tab "Team X", row 14: `J. Smith`, `LW`, `TOR`. The roster includes:
 |---|---|---|---|---|---|---|
 | John Smith | 90 (initial + surname) | +10 | +10 | | **110** | `LW ✓ · TOR ✓ · name 90` |
 | Joel Smith | 90 | -10 | +10 | -20 | **70** | `pos ✗ · TOR ✓ · name 90 · on row 9` |
-| Jake Smyth | token_sort only, about 60: the surnames' `fuzz.ratio` is 80, below 85, so no initial + surname | +4 | 0 | | about 64 | `F · team ≠ · name ~60` |
+| Jake Smyth | 66.67 (token_sort; the surnames' `fuzz.ratio` is 80, below 85, so no initial + surname) | +4 | 0 | | **70.67** | `F · team ≠ · name 67` |
 
-Today's rank by name alone would put Joel and John level, with the order decided by name. The new rank puts John
-first. The exact numbers are pinned in tests.
+These are rapidfuzz 3.14.6 figures from quality-mgr's SM-P1 check: today's `_score` gives John and Joel 83.33 and
+Jake 66.67. Today's rank by name alone puts John and Joel level, with the order decided by name. The new order is
+**John, Jake, Joel**. The exact numbers are pinned in tests.
 
 ## 1. Alternatives
 
@@ -147,12 +179,28 @@ survivor and hand-check it.
 
 ### Phase 2 (SM-2): the service, Admin and the docs
 
-- `services/league_sheet.py`: the second pass, `RowMatch.suggestions` / `hint`, and `tab_reports(..., others)`.
-  Both callers pass the other teams' players and `snapshot.available`.
-- `admin.html`: the buttons with reasons, the hint, and the Choose from roster form.
+- An Admin-side helper (in `services/league_sheet.py` or a small `services/match_review.py`):
+  - `review_rows(report)` (§0.5);
+  - building `others` (§0.4: excluding the bound roster, deduplicated, roster first);
+  - the `ReviewRow` decoration (§0.6).
+
+  `tab_reports` and `match_tab` are unchanged.
+- `routes/admin.py`: decorate the reports for the page; the confirm endpoint refuses a key that isn't
+  review-eligible.
+- `admin.html`: the buttons with reasons, the hint, and the Choose from roster form, for eligible rows only.
 - Tests:
-  - the service fills suggestions after the collision check (taken rows marked);
-  - the hint for a row naming another team's player;
+  - suggestions come after the collision check (taken rows marked from the post-collision matches);
+  - the hint:
+    - for a row naming another team's player;
+    - an available player ("available in Yahoo");
+    - a known-team mismatch gives no hint;
+    - two outside hits give no hint;
+    - a strong roster name outside the top 3 suppresses it;
+    - an outside player listed twice gives one hit;
+  - Admin:
+    - a buyout line and an IR-labelled row below the block get no controls, and the out-of-block row's text isn't
+      rendered;
+    - rendering Admin changes no binding and no writer status;
   - the Admin page renders the reasons and the chooser;
   - confirming a chooser pick binds it;
   - a non-roster ID is still refused.
@@ -179,7 +227,16 @@ test case.
 
 ## 4. Review triage
 
-(SM-P1, to come.)
+SM-P1 (quality-mgr, 2026-12-10, at `48c680f`): **ready with changes**, 5 findings (4 Medium, 1 Low). team-lead
+checked each one against the code. Report: `fha-team/docs/reports/SM-P1-quality-mgr.md`; the log is on PR #37.
+
+| # | Severity | Finding | Checked | Resolution |
+|---|---|---|---|---|
+| F1 | Medium | A pool MATCHED can contradict the row's known NHL team (`matcher.py:201, 213`), and a position tie-break also matches (:228); too weak for "stale row". | Confirmed: `plausible` only rejects when both team and group contradict. | **Accepted.** §0.4: the hint uses its own exact or normalized lookup: same canonical team required when known, exactly one hit, no position tie-break. |
+| F2 | Medium | The gate must use the whole roster's best name, not the top 3; `others` must exclude the bound roster and be deduplicated (a repeat gives false ambiguity). | Confirmed: `suggest` returns 3 by total; `match` gives AMBIGUOUS on repeats (:230). | **Accepted.** §0.4: `roster_best_name` over the full roster; `others` excludes the roster and is deduplicated, roster first; `owner` kept separate; "available in Yahoo". |
+| F3 | Medium | Review controls must be limited to named rows in the counted range or IR block (a buyout line or an out-of-block IR row may be a contact line). | Confirmed: `admin.html:139-141` lists every unbound row, with "(no name)". | **Accepted.** §0.5: `review_rows`, shared by the page and the confirm endpoint; tests for a buyout line and an out-of-block row. |
+| F4 | Medium | Run the ranking and the outside lookup only for Admin; `tab_reports` runs on page loads and in the writer. | Confirmed: callers at `league_view.py:302` and `services/sheet_update.py:92`; `match` scores every candidate on a miss (:232-235). | **Accepted.** §0.6: Admin-only decoration, `tab_reports` unchanged, and the hint avoids `match`. |
+| F5 | Low | The worked numbers are wrong (Jake 70.67 edges Joel 70), and the position split needs precise codes. | Accepted on quality-mgr's rapidfuzz run; `position_group` gives groups only (`names.py:252`). | **Accepted.** The worked example is corrected (John, Jake, Joel); §0.3 gives the code mapping, with `position_group` unchanged. |
 
 ## 5. Implementation notes
 

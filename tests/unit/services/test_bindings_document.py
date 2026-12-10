@@ -29,6 +29,7 @@ from fha.services.league_sheet import (
 from fha.services.sheet_update import prepare_update, write_update
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
+from fha.storage.repository import RepositoryError
 from tests.unit.services.repos import confirm, current_binding, stored_rows
 from tests.unit.services.test_league_sheet_service import NO_ALIASES, ONE, TWO, Interleaved, sheet
 from tests.unit.services.test_sheet_update_service import (
@@ -124,6 +125,64 @@ async def test_a_bind_before_any_row_write_keeps_the_other_tabs_legacy_rows() ->
     assert doc[TAB_REV] == {"Maple": 3}  # Pinecone's reads 0 still
     assert (await load_bindings(repo)).binding("Pinecone") == TabBinding(ONE.team_key, 0)
     assert repo.written == [TAB_BINDINGS]
+
+
+class LegacyDown(InMemoryRepository):
+    """The retired ``row_bindings`` document can't be read; every other one can."""
+
+    async def get(self, collection: str, doc_id: str) -> Any:
+        if (collection, doc_id) == (COLLECTION, ROW_BINDINGS):
+            raise RepositoryError("legacy document unavailable")
+        return await super().get(collection, doc_id)
+
+
+async def test_once_migrated_every_bindings_write_works_with_the_legacy_document_down() -> None:
+    """TO-R2 finding 2: the legacy document is read only for an unmigrated snapshot, so
+    an Admin confirm, a rebind and a sync's written rows all go through without it."""
+    repo = LegacyDown()
+    await repo.put(COLLECTION, TAB_BINDINGS, {"entries": {}, ROWS: {}})  # migrated, nothing bound
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    await bind_tab(repo, "Maple", TWO.team_key)
+    await confirm(repo, "Pinecone", "cy wall|F", "5")
+    await set_aav_override(repo, "3", 8_000_000)
+    snap = await snapshot()
+    update = await prepare_update(repo, snap, BEFORE, (9,))
+    result = await write_update(
+        repo, Clock(), Reads(BEFORE, AFTER), FakeLeagueSheetWriter(), snap, update.digest, (9,)
+    )
+    assert result.kind == "written", result.message
+    rows = (await stored_rows(repo))["Pinecone"]
+    assert rows["cy wall|F"] == {"player_id": "5", "how": "confirmed"}
+    assert {"player_id": "3", "how": "written"} in rows.values()  # the sync's settlement
+    assert await bind_written_rows(
+        repo, "Pinecone", {"new|C": "7"}, await current_binding(repo, "Pinecone")
+    )
+    assert (await stored_rows(repo))["Pinecone"]["new|C"] == {"player_id": "7", "how": "written"}
+
+
+async def test_a_migration_made_while_the_legacy_rows_are_read_is_kept_on_the_retry() -> None:
+    """The first try meets no ``rows`` and reads the legacy document; meanwhile another
+    writer migrates and adds a confirm. The retry finds ``rows`` and changes those,
+    not the legacy copy, so the other writer's confirm stays."""
+    repo = await legacy_repo()
+    binding = TabBinding(ONE.team_key, 0)
+    reading = repo.get
+
+    async def get(collection: str, doc_id: str) -> Any:
+        doc = await reading(collection, doc_id)
+        if doc_id == ROW_BINDINGS and repo.get is get:
+            repo.get = reading  # type: ignore[method-assign]
+            await confirm_row(repo, "Maple", "ann ex|D", "8", TabBinding(TWO.team_key, 0))
+        return doc
+
+    repo.get = get  # type: ignore[method-assign]
+    await confirm_row(repo, "Pinecone", "cy wall|F", "5", binding)
+    rows = await stored_rows(repo)
+    assert rows["Maple"] == {
+        **LEGACY_ROWS["Maple"],
+        "ann ex|D": {"player_id": "8", "how": "confirmed"},
+    }
+    assert rows["Pinecone"] == {OET: CONFIRMED, "cy wall|F": {"player_id": "5", "how": "confirmed"}}
 
 
 async def test_a_missing_document_is_created_in_the_new_layout() -> None:

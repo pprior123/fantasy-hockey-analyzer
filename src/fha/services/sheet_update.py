@@ -323,13 +323,16 @@ async def _claim(repo: Repository, gen0: int, owner: str, now: float) -> str | N
     return verdict
 
 
-async def _still_claimed(repo: Repository, gen0: int, owner: str, now: float) -> bool:
+async def _still_claimed(repo: Repository, gen0: int, owner: str, clock: Clock) -> bool:
+    """Whether ``owner`` still holds the claim on ``gen0``: the deadline is judged by
+    the clock read after the document arrives, so a claim expiring during the read
+    is not held (TO-R2 finding 1)."""
     doc = await repo.get(COLLECTION, GENERATION)
     return (
         doc is not None
         and doc["gen"] == gen0 + 1
         and doc.get("owner") == owner
-        and doc["deadline"] > now
+        and doc["deadline"] > clock.now()
     )
 
 
@@ -586,10 +589,9 @@ async def journaled_write(
         if before_post is not None and (code := await before_post()) is not None:
             return code
         try:
-            now = clock.now()
-            if (code := await journal.blocker(now, exclude=attempt_id)) is not None:
+            if (code := await journal.blocker(clock.now(), exclude=attempt_id)) is not None:
                 return code
-            held = await _still_claimed(journal.repo, gen0, attempt_id, now)
+            held = await _still_claimed(journal.repo, gen0, attempt_id, clock)
             return None if held else "generation_changed"
         except RepositoryError:
             return "storage_failed"

@@ -715,6 +715,10 @@ async def _legacy_rows(repo: Repository) -> dict[str, Any]:
     return dict(doc["entries"]) if doc is not None else {}
 
 
+class _UnmigratedError(Exception):
+    """The bindings document has no ``rows`` yet and the legacy rows are unread."""
+
+
 async def _update_bindings(
     repo: Repository,
     change: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None],
@@ -723,12 +727,26 @@ async def _update_bindings(
     ``change`` gets the current document (``{}`` if none) and its rows (a copy,
     the legacy document's entries while ``rows`` is absent: the migration) and
     returns the new document, or None for no write. It may raise to refuse:
-    nothing is written. True if it wrote."""
-    legacy = await _legacy_rows(repo)  # just before the update; used only if unmigrated
+    nothing is written. True if it wrote.
+
+    The legacy document is read only when an attempt meets a document without
+    ``rows``; a retry that finds ``rows`` (another writer migrated meanwhile)
+    ignores it. So once migrated, the legacy document is no dependency (TO-R2
+    finding 2)."""
+    legacy: dict[str, Any] | None = None
 
     def apply(doc: dict[str, Any] | None) -> dict[str, Any] | None:
         doc = doc or {}
-        rows = dict(doc[ROWS]) if ROWS in doc else copy.deepcopy(legacy)
+        if ROWS in doc:
+            rows = dict(doc[ROWS])
+        elif legacy is None:
+            raise _UnmigratedError
+        else:
+            rows = copy.deepcopy(legacy)
         return change(doc, rows)
 
+    try:
+        return await update_document(repo, COLLECTION, TAB_BINDINGS, apply)
+    except _UnmigratedError:
+        legacy = await _legacy_rows(repo)
     return await update_document(repo, COLLECTION, TAB_BINDINGS, apply)

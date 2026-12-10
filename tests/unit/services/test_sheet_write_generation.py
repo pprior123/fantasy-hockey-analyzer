@@ -356,6 +356,44 @@ async def test_a_write_whose_claim_was_taken_over_before_sending_sends_nothing()
     assert await generation(repo) == {"gen": 2}  # claimed, then taken over; no release
 
 
+class ExpiringRead(InMemoryRepository):
+    """Once armed, moves ``clock`` to ``to`` while the next generation read is in flight."""
+
+    def __init__(self, clock: Clock, to: float) -> None:
+        super().__init__()
+        self.clock, self.to, self.armed = clock, to, False
+
+    async def get(self, collection: str, doc_id: str) -> Any:
+        doc = await super().get(collection, doc_id)
+        if self.armed and (collection, doc_id) == (COLLECTION, GENERATION):
+            self.armed = False
+            self.clock.at = self.to
+        return doc
+
+
+async def test_a_claim_expiring_during_the_last_checks_generation_read_sends_nothing() -> None:
+    """TO-R2 finding 1: the deadline clause alone. The claim is still this write's (same
+    owner and generation, no takeover); the clock reaches its deadline while the last
+    check reads the generation, so the check judges by that later time: nothing sent.
+    One second earlier, the same write goes through."""
+    for at, kind, code in (
+        (T0 + ATTEMPT_SECONDS, "refused", "generation_changed"),
+        (T0 + ATTEMPT_SECONDS - 1, "written", None),
+    ):
+        clock = Clock()
+        repo = await setup(ExpiringRead(clock, at))
+
+        async def arm(repo: Any = repo) -> None:
+            repo.armed = True
+
+        result, writer = await sync(repo, BEFORE, AFTER, clock=clock, before_post=arm)
+        assert (result.kind, result.code) == (kind, code), at
+        assert repo.armed is False  # the last check read the generation
+        assert clock.at == at  # and that read moved the clock
+        assert len(writer.writes) == (kind == "written"), at
+        assert await generation(repo) == {"gen": 2}  # claimed, then released
+
+
 # ---------------------------------------------------------------- manual and automatic
 
 

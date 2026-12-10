@@ -243,6 +243,7 @@ def _row(
         ir=ir,
         has_formula=any(tab.cell(r, c).formula for c in _targets(cols, salary_col)),
         negative_salary=amount is not None and amount < 0,
+        salary_exact=salary.number,
     )
 
 

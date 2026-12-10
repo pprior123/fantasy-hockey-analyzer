@@ -22,7 +22,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from fha.domain.matcher import Aliases, Candidate, MatchResult, Query, Status, match
-from fha.domain.names import canonical_team, normalize_name, position_group
+from fha.domain.names import canonical_team
+from fha.domain.names import row_key as row_key  # re-exported: stored keys use it
 from fha.sources.puckpedia import SalaryRow
 from fha.sources.yahoo.models import Player
 from fha.storage.chunks import load_chunked, save_chunked
@@ -37,12 +38,6 @@ DISMISSED = "dismissed"  # row keys the owner took off the review list
 
 class FreeAgentError(ValueError):
     """An owner action that can't be applied (unknown row, bad cap hit)."""
-
-
-def row_key(name: str, position: str | None) -> str:
-    """A row's identity across imports: normalized name + position group."""
-    group = position_group(position)
-    return f"{normalize_name(name)}|{group.value if group else '?'}"
 
 
 def auto_how(result: MatchResult) -> str:

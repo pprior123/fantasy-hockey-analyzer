@@ -544,3 +544,37 @@ def test_free_ir_rows_are_capped() -> None:
 
     tab = one(TeamTab("Jays", roster(1), below=[IRRow("IR+", None)] * (MAX_IR_ROWS + 3)))
     assert len(tab.empty_ir_rows) == MAX_IR_ROWS
+
+
+# ---------------------------------------------------------------- salary_exact (TO-1)
+
+EXACT_PLAYERS = [
+    Player("Ann Able", salary=2_000_000),
+    Player("Ben Baker", salary=1_000_000.25),
+    Player("Cy Cole", salary="???"),
+    Player("Di Dunn", salary=None),
+    Player("Ed Ewing", salary=-500_000),
+]
+EXACT = [2_000_000, 1_000_000.25, None, None, -500_000]  # the numbers as read
+
+
+def test_salary_exact_is_the_salary_cell_number_before_rounding() -> None:
+    """Whole, fractional, text, blank and negative amounts. ``salary`` stays whole
+    dollars (None for text, blank and negative); ``salary_exact`` is the cell's number."""
+    tab = one(TeamTab("Kiwis", EXACT_PLAYERS, below=[IRRow("IR", Player("Ike", salary=1.5))]))
+    assert [(r.name, r.salary, r.salary_exact) for r in tab.rows] == [
+        ("Ann Able", 2_000_000, 2_000_000),
+        ("Ben Baker", 1_000_000, 1_000_000.25),
+        ("Cy Cole", None, None),
+        ("Di Dunn", None, None),
+        ("Ed Ewing", None, -500_000),
+        ("Ike", 2, 1.5),
+    ]
+    assert all(r.salary_exact is None or type(r.salary_exact) is float for r in tab.rows)
+
+
+def test_salary_exact_is_left_out_of_row_equality() -> None:
+    """A fresh row equals its stored round trip, which has no ``salary_exact``."""
+    row = SheetRow(7, "Ann Able", "C", "TBL", 1_000_000, counted=True, salary_exact=1e6 + 0.25)
+    assert row == SheetRow(7, "Ann Able", "C", "TBL", 1_000_000, counted=True)
+    assert hash(row) == hash(SheetRow(7, "Ann Able", "C", "TBL", 1_000_000, counted=True))

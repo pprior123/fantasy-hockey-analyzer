@@ -97,6 +97,17 @@ async def test_the_parsed_sheet_is_stored_and_read_back() -> None:
     assert decode_sheet(encode_sheet(parsed)) == parsed
 
 
+def test_salary_exact_is_not_stored_so_a_stored_row_has_none() -> None:
+    """TO-1: the codec is unchanged. Only a fresh parse has the unrounded salary."""
+    fresh = parse_sheet(s.grid(s.TeamTab("Kiwis", [s.Player("Ann Able", salary=1_000_000.25)])))
+    assert [r.salary_exact for r in fresh.tabs[0].rows] == [1_000_000.25]
+    doc = encode_sheet(fresh)
+    assert "salary_exact" not in json.dumps(doc)
+    back = decode_sheet(doc)
+    assert [(r.salary, r.salary_exact) for r in back.tabs[0].rows] == [(1_000_000, None)]
+    assert back == fresh
+
+
 async def test_no_contact_detail_is_ever_stored() -> None:
     repo = InMemoryRepository()
     await read_league_sheet(repo, FakeLeagueSheet(sheet()), Clock())

@@ -9,7 +9,7 @@ another cell's contents.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 Status = Literal["ok", "unrecognized"]
@@ -35,6 +35,10 @@ class SheetRow:
     ir: IRLabel | None = None
     has_formula: bool = False  # the name, position, team or salary cell holds one
     negative_salary: bool = False  # SUM adds a number that ``salary`` reads as None
+    # The salary cell's number as read, before rounding (None: not a number). Only a
+    # fresh parse has it: a row decoded from storage has None. Left out of equality,
+    # so a fresh row still equals its stored round trip.
+    salary_exact: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

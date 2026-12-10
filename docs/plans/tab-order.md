@@ -437,6 +437,14 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
 - **TO-3b (team-lead, 2026-12-10):** `prepare_arrange(repo, clock, source, snapshot)` reads the sheet fresh but
   takes the Yahoo snapshot from its caller, as `write_update` does. The caller must pass a fresh roster: TO-4's
   routes fetch with `page_data(force=True)`; TO-5 passes the check's own fresh read.
+- **TO-3b (done, `4576c3c`), accepted by team-lead:**
+  - The attempt-kind check runs for every journaled write, automatic ones included. A manual sync whose attempt
+    listing fails is now refused (`storage_failed`); it fails safe.
+  - **For TO-4:** the Update preview still shows the generic "earlier write" warning and a live confirm when an
+    arrange attempt is unresolved; the confirm then refuses. TO-4 makes the preview say "an ordering write isn't
+    confirmed yet" and disable the confirm.
+  - **For TO-3c:** the sync lost-answer check no longer persists automatic matches; the read-back after it still
+    does, until TO-3c's non-persisting pass.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

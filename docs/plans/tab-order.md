@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **draft v3.1**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. Triage in §4. TO-1 (dormant) is cleared to start; the rest waits for TO-P4. Enabling waits for the owner's answer (§3). The owner needs no review of plans.
+Status: **approved, v3.2**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. Enabling waits for the owner's answer (§3). The owner needs no review of plans.
 
 ## The request
 
@@ -147,6 +147,15 @@ that's not needed anymore".
        - If another binding came in meanwhile (an Admin confirm during the write), nothing is overwritten: the
          result is "written, ordering unverified", and the owner's confirm stands.
        - Rebinds are persisted only after the read-back passes, and only while consent's identities still hold.
+       - A source binding that became `confirmed` for the same player meanwhile is no conflict: the rebind carries
+         `confirmed` (TO-P4 note).
+       - **The set is conditional at the storage level (TO-P4 F1).** A get-check-put in the arranger alone isn't
+         enough: `tab_reports` (`league_sheet.py:346, 362`) writes the whole row-bindings document from a snapshot
+         taken earlier, and a page that finishes after the arrange would erase its rebinds. So every writer of the
+         row-bindings and tab-bindings documents goes through one conditional update (TO-3a): read the document
+         with its version, apply only that writer's own key changes to the current entries, write on the
+         condition that the version is unchanged, and on a conflict re-read and re-apply (a few tries, then an
+         error). `binding_rev` is incremented inside that update, so it's safe against competing writers too.
      - **Lost answer:** check the fresh cell values directly, with no matching and no binding writes (TO-S1
        point 3). `_landed` gets a value-only variant for both kinds.
        - **All new cells present:** go on to the read-back above, then the compare-and-set.
@@ -238,12 +247,28 @@ planner boundary (TO-P2 F8).
      - `guard` passes.
    - mutmut on the new module and any `domain` module touched (`rm -rf mutants` first). Treat every status other
      than `killed` as a survivor and hand-check it.
-3. **TO-3: the write plumbing, with arranging disabled (TO-P3 F7).**
+3. **TO-3a: conditional binding writes (TO-P4 F1).** Independent of arranging; it also closes today's lost-update
+   race between `tab_reports` and an Admin confirm.
+   - The Repository gains a versioned read and a conditional put that raises a conflict error when the document
+     changed (or appeared) since the read. Firestore: the `:commit` write's `currentDocument` precondition
+     (`updateTime`, or `exists: false`), with the version from `batchGet`'s `updateTime`. In memory and local
+     JSON: a per-document counter.
+   - One service helper, "update a document by a function, retrying on conflict".
+   - Every writer of `ROW_BINDINGS` and `TAB_BINDINGS` moves onto it, each applying only its own key changes to
+     the current entries: `bind_tab` (both documents), `tab_reports` (bind once: add a new match only where the
+     current entry is unbound or holds the same player), `confirm_row`, `bind_written_rows`.
+   - Tests:
+     - the storage contract for the conditional put, also against the Firestore emulator;
+     - the TO-P4 interleaving, deterministic: a page reads old bindings, a competing writer commits, then the page
+       saves an unrelated match; the competing entry survives;
+     - a conflict re-applies on the fresh entries; repeated conflicts end in an error, with nothing written.
+   - Update the storage module's "one writer at a time" docstring, and add a dated DECISIONS entry.
+4. **TO-3b: the write plumbing, with arranging disabled (TO-P3 F7).**
    - The attempt `kind` and the cross-kind refusals (§0.6).
    - The value-only `_landed` variant.
    - The non-persisting matching pass for read-backs.
    - The read-back with in-memory rebinds and exact salaries.
-   - The rebinds compare-and-set.
+   - The rebinds compare-and-set, on TO-3a's conditional update.
    - `prepare_arrange` (§0.3).
 
    There's no route or consent yet, and `ARRANGE_ENABLED` stays False. Tests:
@@ -252,7 +277,7 @@ planner boundary (TO-P2 F8).
    - a conflicting Admin confirm during the write is preserved, giving "ordering unverified";
    - exact-salary verification;
    - a matched player with no Yahoo name refuses.
-4. **TO-4: the manual Tidy page and consent.**
+5. **TO-4: the manual Tidy page and consent.**
    - The route, template, preview and confirm.
    - The digest with `kind`, rebinds and the identities.
    - Consent storage and validity (§0.5), `binding_rev` in `bind_tab`, and the zero-edit "Keep in order".
@@ -264,7 +289,7 @@ planner boundary (TO-P2 F8).
      - a recreated tab, another spreadsheet, or an unbind and rebind voids consent, including an old zero-edit
        confirm;
      - with `ARRANGE_ENABLED` False, every entry point refuses.
-5. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
+6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
    attempts, the flag), the log and banner.
    - Tests:
      - the switch off is unchanged;
@@ -273,7 +298,7 @@ planner boundary (TO-P2 F8).
      - consent withdrawn mid-check;
      - an unresolved attempt blocks;
      - a sorted stored tab whose player changed NHL team still re-reads and tidies.
-6. **TO-6: docs and enabling.**
+7. **TO-6: docs and enabling.**
    - SPEC §4a: "Arranging my tab" and the automatic path.
    - DECISIONS: a new dated entry with §0, §1 and the trade-off.
    - The plan's notes.
@@ -358,6 +383,24 @@ team-lead checked each against the code (`writer.py:105, 163`, `routes/sheet_upd
 | F6 | Medium | A sorted stored tab can't prove it's tidy. | §0.7: with consent, always a fresh read; refusals are checked before no-change. |
 | F7 | Medium | Who owns the sync precondition; split TO-3. | §0.3: `prepare_arrange`. §2: the plumbing (TO-3) is split from the route and consent (TO-4). |
 
+### TO-P4 (v3.1 narrow re-check, quality-mgr, 2026-12-10, at `10ec590`): ready with changes, 1 High
+
+TO-P3 F1-F3 and F5-F7 closed; F4's original cases addressed. team-lead checked the new finding against the code
+(`league_sheet.py:346, 362, 175-178, 371-372, 383-384`; `storage/repository.py:59`, whose `put` replaces the whole
+document; `storage/firestore.py:86`) and accepts it:
+
+| # | Severity | Finding | Resolution (v3.2) |
+|---|---|---|---|
+| F1 | High | An older whole-document binding write (`tab_reports`) can erase a successful arrange compare-and-set; `binding_rev` needs the same protection. | §0.6 and new phase TO-3a: a storage-level conditional update that every binding writer uses, applying only its own changes; the interleaving test. |
+| Note | - | Reuse the manual preview's `suppress_sheet_auto`; use the auto path's fresh roster. | §5. |
+| Note | - | Old attempt records lack `kind`; keep a newer `confirmed` method on rebind. | §5 and §0.6. |
+
+The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
+
 ## 5. Implementation notes
 
-(To come.)
+- **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does
+  (`routes/sheet_update.py:89`), so it doesn't dispatch a competing automatic check (TO-P4).
+- **TO-5:** the automatic arrange uses the fresh Yahoo roster the check already read; no second roster fetch.
+- **TO-3b:** an attempt record with no `kind` (every record from before this change,
+  `services/sheet_update.py:258`) reads as `sync`.

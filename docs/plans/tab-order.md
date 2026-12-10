@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **revised after TO-P1 (not ready, 8 findings, all accepted; triage in §4)**, 2026-12-10. Blocked on the owner's answer to §3 before TO-1; re-review (TO-P2) after the answer. The owner needs no review of plans.
+Status: **revised after TO-P1** (not ready, 8 findings, all accepted; triage in §4), 2026-12-10. The owner answered F1 ("just the four", §0.1). Waiting for quality-mgr's re-review (TO-P2). The owner needs no review of plans.
 
 ## The request
 
@@ -47,7 +47,7 @@ that's not needed anymore".
 
 ## 0. Decisions
 
-1. **Mechanism: blocked on the owner's answer (TO-P1 F1).** Two candidates:
+1. **Mechanism: A, settled by the owner's answer (TO-P1 F1).** The two candidates were:
    - **A. Rewrite the four cells as values** (name, position, team, salary). This keeps SPEC §4a's contract: no row
      is inserted or deleted, column A and every other cell are never read or written, and it reuses the `CellEdit`,
      `guard` and `batchUpdate` path the IR moves use. **It is correct only if the owner's player rows hold nothing
@@ -57,10 +57,10 @@ that's not needed anymore".
      anything beside the roster rows (a contact block) and rewrites references to moved cells. A SUM range whose
      first or last row moves can shrink or shift, which would corrupt PAYROLL. B needs its own plan and review.
 
-   **QUESTION FOR PAUL** (sent with this revision): what is on his tab's player rows besides the name, position,
-   team and salary cells? **Recommended:** A if there is nothing else. If there are other per-player columns, team-lead
-   writes the B plan, or tidy-only with no reorder if B's risks are too high. The rest of this plan holds for A, and
-   TO-1 doesn't start until the answer is in.
+   **The owner's answer** (2026-12-10, after looking at the sheet, relayed in
+   `fha-team/docs/relay-2026-12-10-tab-order.md`): the player rows hold **"just the four"**. So **A** is chosen and
+   B is dropped. A's assumption is now the owner's statement. SPEC §4a and DECISIONS record it, so a future layout
+   change (an extra season's column) is known to break it.
 2. **The order** over the counted range (the PAYROLL range):
    - **group:** C, LW, RW, D, G, then no recognisable position. The group is the **first** position in the row's
      position cell, as written after the tidy, so a `C,LW` player sorts as C.
@@ -211,8 +211,7 @@ blank position), `rebinds` would carry his new key with the old `how`.
 
 ## 2. Phases
 
-One task per phase, one commit each, a fresh developer session each, every phase green. **TO-1 starts only after the
-owner answers §3 and the mechanism is settled.**
+One task per phase, one commit each, a fresh developer session each, every phase green. TO-1 starts after TO-P2.
 
 ### Phase 1 (TO-1): the parser and the domain. Test first.
 
@@ -289,9 +288,7 @@ when it's live.
 
 ## 3. Open questions
 
-- **For the owner (blocks TO-1):** what is on his tab's player rows besides the name, position, team and salary
-  cells? For example: another season's salary column, notes, or anything to the right of the roster rows. **Recommended
-  if there is nothing else:** mechanism A as written.
+None. The owner's answer on other per-player cells (2026-12-10) is "just the four" (§0.1).
 
 ## 4. Review triage
 
@@ -300,7 +297,7 @@ checked each one against the code. Report: `fha-team/docs/reports/TO-P1-quality-
 
 | # | Severity | Finding | Checked | Resolution |
 |---|---|---|---|---|
-| F1 | High | The four-cell rewrite would leave other per-player cells (extra seasons' salaries, notes, formulas) with the row. | Confirmed: `DECISIONS.md:439-440` records extra seasons' salary columns on some tabs. The writer sends `userEnteredValue` for the four cells only. | **Accepted.** §0.1 is blocked on the owner's answer (§3). Mechanism A applies only if the rows hold nothing else; B needs its own plan. |
+| F1 | High | The four-cell rewrite would leave other per-player cells (extra seasons' salaries, notes, formulas) with the row. | Confirmed: `DECISIONS.md:439-440` records extra seasons' salary columns on some tabs. The writer sends `userEnteredValue` for the four cells only. | **Accepted.** The owner was asked, and answered "just the four" (2026-12-10). Mechanism A was chosen (§0.1). |
 | F2 | High | Destinations must be verified (a skipped row can hold a formula in position or team), and pinning must cover the tidy too. | Confirmed: `parse.py:205` skips on no name and a blank salary; only `_free` checks every target cell. | **Accepted.** §0.3 limits slots to parsed movable rows, `_free` rows and freed rows. §0.4 means pinned rows are never moved or tidied, IR included. Parser-backed tests. |
 | F3 | High | Rounded salaries: a swap could change fractional amounts while PAYROLL still agrees. | Confirmed: `_whole` rounds (`parse.py:342-345`). The read-back compares parsed values. | **Accepted.** §0.4 pins a row whose exact amount isn't whole dollars (`salary_exact`), and an IR move of one refuses. Exact carrying is rejected for now (§1). |
 | F4 | High | Tidy can clear a messy unmatched row and re-add the player with the incoming AAV. | Confirmed: unmatched → drop (`sheet_update.py:175`); add → `_new_row` with `m.aav`. | **Accepted.** §0.6: when arranging, only identified drops (bound to a player who left) are cleared; others are left as is and listed, or ticked. |

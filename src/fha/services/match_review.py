@@ -1,0 +1,133 @@
+"""Admin's league-sheet row review: suggestions, the stale-row hint, the chooser.
+
+Plan ``docs/plans/smarter-match.md`` §0.4-0.6, SPEC §6. Admin only: the page loads
+and the sheet writer call ``tab_reports`` and pay nothing for this. Nothing here
+binds a row or is stored; the owner confirms a pick through ``/admin/sheet/confirm``.
+
+- ``review_rows`` is the rows up for review: unbound, named, and counted or inside
+  the IR block (the writer's rule: an IR row further down may be a contact line).
+  The page and the confirm endpoint share it.
+- ``listed_rows`` is the unbound rows the page may show: the review rows plus the
+  nameless counted or in-block lines (a buyout), shown without controls.
+- ``review_tab`` decorates one report: each review row's suggestions (ranked after
+  the whole tab's collision check, so sheet order can't decide who is free), the
+  hint, and the roster chooser.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from fha.domain.match_suggest import Outside, Suggestion, stale_hint, suggest
+from fha.domain.matcher import Aliases, Query
+from fha.domain.names import canonical_team
+from fha.services.free_agents import candidates
+from fha.services.league_sheet import RowMatch, TabReport
+from fha.sources.league_sheet.models import SheetRow
+from fha.sources.yahoo.models import LeagueSnapshot, Player, Team
+
+
+@dataclass(frozen=True)
+class ReviewRow:
+    match: RowMatch
+    suggestions: tuple[Suggestion, ...]
+    hint: Outside | None
+
+    @property
+    def hint_team(self) -> str | None:
+        """The hinted player's NHL team as the reasons spell it (``TOR``)."""
+        return _team(self.hint.candidate.team) if self.hint else None
+
+
+@dataclass(frozen=True)
+class Choice:
+    """One roster player in the "Choose from roster" select."""
+
+    player_id: str
+    label: str  # "Name · Pos · Team", plus "(on row N)" when matched
+
+
+@dataclass(frozen=True)
+class TabReview:
+    reviews: dict[int, ReviewRow]  # by sheet row number
+    chooser: tuple[Choice, ...]  # the bound roster, by name
+
+
+def _shown(row: SheetRow, report: TabReport) -> bool:
+    block = report.tab.ir_block
+    return row.counted or (block is not None and block[0] <= row.row <= block[1])
+
+
+def listed_rows(report: TabReport) -> tuple[RowMatch, ...]:
+    """The unbound rows Admin lists: counted or in the IR block."""
+    return tuple(m for m in report.rows if m.player_id is None and _shown(m.row, report))
+
+
+def review_rows(report: TabReport) -> tuple[RowMatch, ...]:
+    """The rows up for review: listed, with a name, and a cascade result."""
+    return tuple(m for m in listed_rows(report) if m.row.name.strip() and m.result is not None)
+
+
+def taken_rows(report: TabReport) -> dict[str, list[int]]:
+    """Player ID -> the rows matched to him, after the collision check."""
+    taken: dict[str, list[int]] = {}
+    for m in report.rows:
+        if m.player_id is not None:
+            taken.setdefault(m.player_id, []).append(m.row.row)
+    return taken
+
+
+def outside(snapshot: LeagueSnapshot, team: Team) -> tuple[Outside, ...]:
+    """Every player off ``team``'s roster: other teams' first, then available ones.
+
+    Deduplicated by player ID (the first wins, so roster data beats the available list).
+    """
+    seen = {e.player.player_id for e in team.roster}
+    found: list[Outside] = []
+
+    def add(players: Iterable[Player], owner: str | None) -> None:
+        for c in candidates(players):
+            if c.player_id not in seen:
+                seen.add(c.player_id)
+                found.append(Outside(c, owner))
+
+    for other in snapshot.teams:
+        if other.team_key != team.team_key:
+            add((e.player for e in other.roster), other.name)
+    add(snapshot.available, None)
+    return tuple(found)
+
+
+def review_tab(
+    report: TabReport, team: Team, snapshot: LeagueSnapshot, aliases: Aliases
+) -> TabReview:
+    roster = candidates(e.player for e in team.roster)
+    taken = taken_rows(report)
+    others: tuple[Outside, ...] | None = None  # built on the first review row
+    reviews: dict[int, ReviewRow] = {}
+    for m in review_rows(report):
+        query = Query(m.row.name, m.row.team or None, m.row.position or None)
+        found = suggest(query, roster, taken, aliases)
+        if others is None:
+            others = outside(snapshot, team)
+        hint = stale_hint(query, others, found.best_name, aliases)
+        reviews[m.row.row] = ReviewRow(m, found.top, hint)
+    chooser = tuple(
+        Choice(c.player_id, _label(c.name, c.position, c.team, taken.get(c.player_id, [])))
+        for c in sorted(roster, key=lambda c: (c.name, c.player_id))
+    )
+    return TabReview(reviews, chooser)
+
+
+def _label(name: str, position: str | None, team: str | None, rows: Sequence[int]) -> str:
+    parts = [name, position or "", _team(team) or ""]
+    label = " · ".join(p for p in parts if p)
+    if rows:
+        word = "row" if len(rows) == 1 else "rows"
+        label += f" (on {word} {', '.join(map(str, sorted(rows)))})"
+    return label
+
+
+def _team(team: str | None) -> str | None:
+    return canonical_team(team) or team or None

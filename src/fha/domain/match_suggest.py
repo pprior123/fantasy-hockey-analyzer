@@ -68,7 +68,11 @@ _WORD_CODE = {
 }
 # Tags that name a group but no position.
 _WORD_GROUP = dict.fromkeys(("f", "w", "forward", "wing", "winger"), PositionGroup.FORWARD)
-_PHRASES = (("left wing", "lw"), ("right wing", "rw"))
+# Two-word positions, matched as whole words ("Cleft Wing" isn't one).
+_PHRASES = (
+    (re.compile(r"\bleft wing(?:er)?\b"), "lw"),
+    (re.compile(r"\bright wing(?:er)?\b"), "rw"),
+)
 _NON_LETTERS = re.compile(r"[^a-z]+")
 
 
@@ -107,7 +111,7 @@ def position_codes(raw: str | None) -> tuple[frozenset[str], PositionGroup | Non
     letters = "".join(ch for ch in folded if not unicodedata.combining(ch))
     text = " ".join(_NON_LETTERS.split(letters))
     for phrase, code in _PHRASES:
-        text = text.replace(phrase, code)
+        text = phrase.sub(code, text)
     words = text.split()
     codes = frozenset(_WORD_CODE[w] for w in words if w in _WORD_CODE)
     groups = {_CODE_GROUP[c] for c in codes} | {_WORD_GROUP[w] for w in words if w in _WORD_GROUP}

@@ -2994,3 +2994,64 @@ indexes.
 over); today without held slots (overstates the gain and shows false gaps);
 today only before the first game (throws away the late games, when the owner
 looks for an add).
+
+## 2026-12-10 — Smarter match suggestions
+
+**What.** Admin's review of a league-sheet row the cascade couldn't bind now
+offers the tab's best 3 roster players by a combined score, a stale-row hint,
+and a chooser of the whole roster. The owner (2026-12-10): "it has often been
+clear what player I should bind to but your suggestions don't include it. You
+can match by team, position, salary, and fuzzy name match and then produce a
+score that way, right?", and "from roster should be the default that it chooses
+the top 3 from, unless it is obviously not a player from their roster". Plan
+and review triage: `docs/plans/smarter-match.md` (PR #37). SPEC §6.
+
+**The score**, in points (constants in `domain/match_suggest.py`):
+- name 0-100: the best of `matcher.name_score` (roster scope) and initial +
+  surname, 90 (`INITIAL_SURNAME`) when the row's first name is one letter the
+  player's starts with and the surnames' `fuzz.ratio` is at least 85
+  (`SURNAME_RATIO`);
+- position: +10 for a shared code (`POS_OVERLAP`; the player's Yahoo eligible
+  positions, else his display position), +4 for the same F / D / G group
+  (`POS_GROUP`), -10 for a contradicting group (`POS_CONTRADICTS`). A cell
+  naming two groups (`C/D`) is mixed: no group term, but a shared code still
+  scores +10. Words map to codes ("Left Winger" reads LW, matched as whole
+  words);
+- NHL team: +10 for the same canonical team (`TEAM_SAME`); a different one 0,
+  with the reason `team ≠`;
+- taken: -20 for a player matched to another row (`TAKEN`), one penalty
+  however many rows ("on rows 9, 14"). Taken comes from the matches that
+  survive the whole tab's collision check, so sheet order can't decide who is
+  free; the two rows of a collision hold nobody.
+
+The rank is the total, then the name score, then name and player ID.
+
+**The hint.** Shown only when no roster player's name scores 90 or more
+(`HINT_GATE`, over the whole roster, not the top 3). Its own exact or
+normalized name lookup (never fuzzy), over the other fantasy teams' rosters and
+then the available players, the bound roster excluded and each player once
+(roster data first). The row's canonical team, when known, must match. Exactly
+one hit gives the hint; none or several give none, with no position tie-break.
+
+**No automatic binding.** Statuses, the cascade, the writer's statuses and the
+stored bindings are unchanged: a wrong automatic binding silently moves a
+salary (M3; SPEC §6). The review runs in Admin only; `tab_reports` (page loads,
+the sheet writer) pays nothing.
+
+**No salary signal.** Yahoo has no AAV, and the sheet's salary map is built from
+the matches, so a salary term would be circular. A PuckPedia or manual AAV could
+become a small tie-breaker later.
+
+**Review rows.** One helper (`match_review.review_rows`) decides which rows get
+controls, for the page and the confirm endpoint alike: unbound, named, counted
+or inside the IR block, whatever the cascade's status (unmatched rows too: the
+badly spelled ones this change is for). The writer's own review list (review
+and ambiguous rows only) is unchanged (team-lead, 2026-12-10). The endpoint now refuses any other row, a bound one
+included: the page never offered a bound row, so only a hand-made form could
+send one.
+
+**Alternatives.** Automatic binding above a high bar and margin (saves a tap,
+risks a silent wrong salary); changing the cascade or the review bar (status
+changes reach the sheet writer); AI ranking (rejected by the owner); a search
+box with a JS filter instead of a native select (a native select type-aheads
+on a phone and needs no script).

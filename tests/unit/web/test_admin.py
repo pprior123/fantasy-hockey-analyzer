@@ -13,9 +13,12 @@ from itsdangerous import URLSafeTimedSerializer
 
 from fha.domain.names import normalize_name
 from fha.services.aliases import load_aliases
+from fha.services.free_agents import row_key
+from fha.services.league_sheet import load_league_sheet, tab_reports
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as SETTINGS_COLLECTION
 from fha.services.settings import RATING
+from fha.services.sheet_update import _row as writer_row
 from fha.sources.google_auth import GoogleAuthError
 from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet
 from fha.sources.league_sheet.parse import parse_sheet
@@ -394,6 +397,137 @@ def test_a_row_match_must_be_a_tab_row_and_a_roster_player(
     assert post(c, "/admin/sheet/confirm", data={**form, **change}) == {
         "kind": "error",
         "text": text,
+    }
+
+
+# ---------------------------------------------------------------- row review (smarter match)
+
+OTHER = TEAM2.roster[0].player  # on Team 2: a stale row on Pinecone names him
+REVIEW_GRID = s.grid(
+    replace(
+        sheet_tab(
+            "Pinecone",
+            TEAM1,
+            [
+                s.Player("Zed Nobody", "C", "TBL", 900_000),
+                s.Player("", "", "", 500_000),  # a buyout line: no name
+                s.Player(OTHER.name, "C", "", 800_000),
+                s.Player(FREE[0].name, "LW", "", 700_000),
+            ],
+        ),
+        below=[
+            s.IRRow("IR", s.Player("Ira Slot", "D", "TOR", 600_000)),
+            s.IRRow("Note"),
+            s.IRRow("IR", s.Player("Otto Outside", "C", "TOR", 400_000)),
+        ],
+    )
+)
+
+
+def review_client(services: Any = None) -> TestClient:
+    c = client(services)
+    upload_sheet(c, to_xlsx(REVIEW_GRID))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    return c
+
+
+def confirm_forms(html: str) -> list[str]:
+    """The row keys that have a confirm control on the page."""
+    return re.findall(r'action="/admin/sheet/confirm".*?name="key" value="([^"]*)"', html, re.S)
+
+
+def test_a_buyout_line_and_an_ir_row_below_the_block_get_no_controls() -> None:
+    html = review_client().get("/admin").text
+    assert re.search(r"Row \d+: <strong>\(no name\)</strong>", html)  # the buyout line is listed
+    assert "Otto Outside" not in html  # below the IR block: may be a contact line
+    keys = set(confirm_forms(html))
+    assert "zed nobody|F" in keys
+    assert "ira slot|D" in keys  # inside the IR block
+    assert "|?" not in keys  # the buyout line's key
+    assert not any(k.startswith("otto") for k in keys)
+
+
+def test_the_page_renders_reasons_hints_and_the_chooser() -> None:
+    html = review_client().get("/admin").text
+    assert re.search(r"<span class=\"muted\">[^<]* · name \d+</span>", html)
+    assert (OTHER.nhl_team, FREE[0].nhl_team) == ("Mon", "Mon")  # Yahoo's code; shown as MTL
+    assert (
+        f"Looks like <strong>{OTHER.name}</strong> (MTL), on <strong>Team 2</strong>: a stale row."
+    ) in html
+    assert (
+        f"Looks like <strong>{FREE[0].name}</strong> (MTL), available in Yahoo: a stale row."
+        in html
+    )
+    assert 'aria-label="Choose from roster for row ' in html
+    for e in TEAM1.roster:
+        assert f'<option value="{e.player.player_id}">{e.player.name} · ' in html
+    assert re.search(r"<option [^>]*>[^<]*\(on row \d+\)</option>", html)
+
+
+def test_rendering_admin_binds_nothing_and_changes_no_status() -> None:
+    svc = make_services()
+    c = review_client(svc)
+    c.get("/admin")  # the page's own automatic matches (bind once) are stored here
+    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    statuses = writer_statuses(svc)
+    first = c.get("/admin").text
+    after = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    assert after == before
+    assert writer_statuses(svc) == statuses
+    assert statuses["zed nobody|F"] in ("review", "unmatched")
+    for key in ("zed nobody|F", f"{normalize_name(OTHER.name)}|F", "ira slot|D"):
+        assert key in confirm_forms(first)  # offered with suggestions, still unbound
+        assert key not in after["entries"]["Pinecone"]
+    assert c.get("/admin").text == first
+
+
+def writer_statuses(svc: Any) -> dict[str, str]:
+    """Each Pinecone row's status as the sheet writer sees it (SPEC §4a "Writing")."""
+
+    async def read() -> dict[str, str]:
+        stored = await load_league_sheet(svc.repo)
+        assert stored is not None
+        reports = await tab_reports(svc.repo, stored[0], DEMO.teams, await load_aliases(svc.repo))
+        [mine] = [r for r in reports if r.tab.name == "Pinecone"]
+        return {m.key: writer_row(m).status for m in mine.rows}
+
+    return asyncio.run(read())
+
+
+def test_confirming_a_chooser_pick_binds_it() -> None:
+    c = review_client()
+    pick = TEAM1.roster[-1].player  # missing from the tab, not a suggestion needed
+    form = {"tab": "Pinecone", "key": "zed nobody|F", "player_id": pick.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "ok",
+        "text": "Pinecone: row matched.",
+    }
+    html = c.get("/admin").text
+    assert "<strong>Zed Nobody</strong>" not in html
+    assert "zed nobody|F" not in confirm_forms(html)
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("|?", "Pinecone: that row isn't up for review."),  # the buyout line
+        ("otto outside|F", "Pinecone: that row isn't up for review."),  # below the block
+    ],
+)
+def test_confirming_a_row_not_up_for_review_is_refused(key: str, text: str) -> None:
+    c = review_client()
+    form = {"tab": "Pinecone", "key": key, "player_id": TEAM1.roster[-1].player.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {"kind": "error", "text": text}
+
+
+def test_confirming_a_matched_row_is_refused() -> None:
+    c = review_client()
+    first = TEAM1.roster[0].player
+    key = row_key(first.name, first.display_position.split(",")[0])
+    form = {"tab": "Pinecone", "key": key, "player_id": first.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "error",
+        "text": "Pinecone: that row isn't up for review.",
     }
 
 

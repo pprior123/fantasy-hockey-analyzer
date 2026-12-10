@@ -240,4 +240,26 @@ checked each one against the code. Report: `fha-team/docs/reports/SM-P1-quality-
 
 ## 5. Implementation notes
 
-(To come.)
+**SM-1** (`f705230`, the domain):
+- `suggest` returns `Suggestions(top, best_name)`: the top 3 and the whole roster's best name score, which the
+  service passes to `stale_hint` as `roster_best_name`. `taken` maps a player ID to a sequence of rows.
+- `matcher._score` became `matcher.name_score` (public); this plan's `_score` means it.
+- A player's codes come from his Yahoo eligible positions first, his display position when those are empty.
+  `Candidate.eligible` is filled only by `free_agents.candidates`.
+- A mixed cell (`C/D`) has no group term but still scores +10 on a shared code.
+- Several taken rows read "on rows 9, 14", with one penalty. The overlap reason joins codes: "C/RW ✓".
+- `stale_hint` itself deduplicates its hits by player ID.
+
+**SM-2** (the service, Admin, the docs):
+- `services/match_review.py` holds `review_rows`, `listed_rows` (the unbound rows the page lists: counted or in
+  the IR block, named or not), `taken_rows`, `outside` and `review_tab` (`TabReview(reviews by row number,
+  chooser)`). It builds `others` once per tab, on the first review row.
+- Review rows include every unbound named row in range, whatever the cascade's status (review, unmatched,
+  ambiguous), as Admin listed them before. The writer's own review list (`sheet_update`) still takes review and
+  ambiguous rows only; it is unchanged.
+- The confirm endpoint's new refusal reads "that row isn't up for review"; it covers a bound row too.
+- The hint shows the canonical NHL code ("TOR"), as the reasons do; the chooser too, falling back to Yahoo's
+  string when unmapped.
+- `position_codes` now matches "left wing(er)" / "right wing(er)" as whole words (SM-1 replaced substrings, so
+  "Left Winger" became `lwer` and read nothing). mutmut on `fha.domain.match_suggest*`: 203 of 203
+  killed.

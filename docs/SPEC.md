@@ -590,6 +590,38 @@ Cascade:
 4. Fuzzy (`rapidfuzz`, score ≥ 90) → **candidate only**, requires owner
    confirmation on the review screen.
 
+**League-sheet row review (Admin).** A row the cascade doesn't bind is shown in
+Admin with suggestions; nothing binds until the owner confirms one (DECISIONS,
+2026-12-10 "Smarter match suggestions"; `domain/match_suggest.py`,
+`services/match_review.py`). Admin only: page loads and the sheet writer don't
+rank.
+
+- **Which rows.** Unbound rows with a name, counted or inside the IR block (the
+  writer's rule). A nameless line (a buyout) is listed without controls; an
+  IR-labelled row below the block isn't listed (it may be a contact line). The
+  confirm endpoint refuses any other row, and still accepts only a player on
+  the tab's Yahoo roster.
+- **Suggestions: the top 3 of the tab's roster**, ranked after the whole tab's
+  collision check, by a score in points: the **name**, 0–100 (the best of the
+  roster-scope name score and *initial + surname*: "J. Smith" scores 90
+  against a J. whose surname's `fuzz.ratio` is at least 85); the **position**,
+  +10 for a code the row shares with the player's Yahoo eligible positions,
+  +4 for the same F / D / G group, -10 for a contradicting group; the **NHL
+  team**, +10 when equal (a different team costs nothing, trades are common);
+  **taken**, -20 for a player already matched to another row. No salary
+  signal. Ties go to the name score, then name and ID. Each button reads
+  "Name · Pos · reasons", e.g. `LW ✓ · TOR ✓ · name 90` or
+  `pos ✗ · team ≠ · name 81 · on row 12`.
+- **The stale-row hint.** When no roster player's name scores 90 or more, an
+  exact or normalized name lookup over the other teams' rosters, then the
+  available players (the bound roster excluded, each player once), may find
+  exactly one player (on the row's NHL team when it's known): "Looks like
+  **Bob Smith** (TOR), on **Team X**: a stale row" (or "available in Yahoo").
+  A hint only, never a binding; zero or several hits give none.
+- **Choose from roster.** A select of every player on the roster by name,
+  "Name · Pos · Team", with "(on row N)" for matched ones, posting to the same
+  confirm endpoint.
+
 Seed the alias table from `alias_seed.json`. Every seed alias is also a test
 case.
 

@@ -14,7 +14,6 @@ from fha.services.suggest import (
     Week,
     WeekPlan,
     add_candidates,
-    games,
     horizon,
     load_week,
     plan_week,
@@ -152,12 +151,10 @@ async def replace(request: Request) -> HTMLResponse:
         )
     rows = swap.rows
     gains: dict[str, SwapGain] = {}
-    game_totals: dict[str, int] = {}
     if priced is not None and priced[1] is not None:
         fas = [r.player for r in rows]
         playing, today = priced[2], priced[3]
         gains = replace_gains(view, swap.drop, fas, playing, today=today)
-        game_totals = {fa.player_id: games(fa, playing, today=today, drop=swap.drop) for fa in fas}
         rows = tuple(
             sorted(
                 rows,
@@ -186,7 +183,6 @@ async def replace(request: Request) -> HTMLResponse:
         week=week.value if week and can_plan else None,
         week_plan=priced[0] if priced else None,
         gains=gains,
-        game_totals=game_totals,
         priced=only is not None,
         categories=data.view.config.categories,
         mode=mode,

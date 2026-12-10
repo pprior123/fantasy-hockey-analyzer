@@ -18,6 +18,9 @@ started player be dropped).
 
 The value of a swap is ``Σ over the days [best lineup with the swap - best lineup now]``:
 TTLTST x the starts the add would get, minus whom he benches and what the drop loses.
+Net starts comes from the same solves: ``Σ over the days [starts(best lineup with the
+swap) - starts(best lineup now)]``, every horizon day, so the change in how many starting
+slots the team fills (SwapGain.net_starts). It is shown beside the gain, never ranked by.
 No projections: a player plays when his NHL team has a game and he has no status (or
 ``DTD``); every other status means he doesn't (SPEC §1, "Added after Phase 1").
 Display text is the screens' job; this returns dates, slot types and integer units.
@@ -75,8 +78,7 @@ class Suggestion:
     add: PlayerRow
     drop: PlayerRow | None  # None: an open spot, nobody dropped
     gain: int  # units (TTLTST-starts x SCALE)
-    starts: int  # the add's starts
-    games: int  # the add's games he could play for you with this drop (Starts' M)
+    net_starts: int  # the team's starts with the swap minus without it, over the horizon
     filled: tuple[tuple[date, str], ...]  # the days and slot types he starts in
     cap_ok: bool | None  # None: the cap fit is unknown
 
@@ -290,8 +292,8 @@ def add_candidates(
     ]
 
 
-# A drop option's sort key, the drop, its gain, the cap fit and the pair's games.
-_Best = tuple[tuple[int, bool, float, str], PlayerRow | None, SwapGain, bool | None, int]
+# A drop option's sort key, the drop, its gain and the cap fit.
+_Best = tuple[tuple[int, bool, float, str], PlayerRow | None, SwapGain, bool | None]
 
 
 def rank(
@@ -336,12 +338,12 @@ def rank(
                 drop.player_id if drop else "",
             )
             if best is None or key < best[0]:
-                best = (key, drop, result, ok, len(pair_days))
+                best = (key, drop, result, ok)
         if best is None or best[2].gain < MIN_GAIN:
             continue
-        _, drop, result, ok, n_games = best
+        _, drop, result, ok = best
         filled = tuple((dates[i], slot) for i, slot in result.filled)
-        rows.append(Suggestion(fa, drop, result.gain, result.starts, n_games, filled, ok))
+        rows.append(Suggestion(fa, drop, result.gain, result.net_starts, filled, ok))
     rows.sort(key=lambda s: (-s.gain, -_value(s.add), s.add.name, s.add.player_id))
     return Ranking(_gaps(dates, days, per_day), tuple(rows[:top]), open_spot)
 
@@ -373,7 +375,7 @@ def replace_gains(
     *,
     today: Today = NOT_TODAY,
 ) -> dict[str, SwapGain]:
-    """Replace's Week + and Starts: each free agent in ``rows`` swapped for ``drop``."""
+    """Replace's Week + and Net starts: each free agent in ``rows`` swapped for ``drop``."""
     mine = view.my_team
     if mine is None:
         return {}
@@ -391,18 +393,6 @@ def replace_gains(
             add_days = _pair_days(_game_days(fa, playing), drop, today)
         gains[fa.player_id] = week.gain(player, add_days)
     return gains
-
-
-def games(
-    row: PlayerRow,
-    playing: Sequence[Collection[str]],
-    *,
-    today: Today = NOT_TODAY,
-    drop: PlayerRow | None = None,
-) -> int:
-    """His NHL team's games over the horizon that he could play for you in a swap for
-    ``drop`` (Starts' M)."""
-    return len(_pair_days(_game_days(row, playing), drop, today))
 
 
 @dataclass(frozen=True)

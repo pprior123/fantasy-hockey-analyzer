@@ -2995,6 +2995,48 @@ over); today without held slots (overstates the gain and shows false gaps);
 today only before the first game (throws away the late games, when the owner
 looks for an add).
 
+## 2026-12-10 — Net starts replaces N of M
+
+**What.** Suggest adds and Replace show **Net starts** where they showed Starts
+("2 of 2"). The owner (2026-12-10): "when we replace a player it says something
+like "2 of 2", I want to see "net increase in games played by my team"". Week +
+already netted the drop; Starts counted only the add's own starts. Plan and
+review triage: `docs/plans/net-starts.md` (PR #35).
+
+**Definition.** `Σ over the horizon's days [starts(best lineup with the swap) -
+starts(best lineup now)]` (`SwapGain.net_starts`), from the same solves, days,
+per-day slots and today rules as Week +. Every horizon day counts, including
+days the add has no game, which is where the drop's lost starts are. With
+values >= 0 the best lineup also has the most starts, so this is the change in
+how many C/LW/RW/D starts the team fills, whatever the TTLTST. Skaters only.
+
+**Display.** One column, **Net starts**, replacing Starts on both pages (the
+owner's ask reads as replace, and Suggest already has 9 columns on a phone).
+Cell text `+2`, `0`, `-1` (no sign on zero, so `signed` isn't reused: a new
+`net_starts` filter); marked good only above 0; a Replace row that can't be
+priced keeps its dash. Suggest keeps Fills, the add's own starts, and its note
+says why Fills can list two days beside a net of 0. Replace no longer shows the
+add's own start count: Net starts is the number asked for, and Week + already
+reflects his starts. The notes define the team total only, not "the add's
+starts less the drop's and anyone he benches", which is wrong when a bench
+player takes the drop's slot.
+
+**Ranking unchanged.** By Week +, then the add's TTLTST; the best drop per add
+is still the highest Week +. Week + weighs each start by TTLTST; ranking by net
+starts would put a weak player with more games above a strong one. A positive
+Week + with a negative net is a real trade-off, now visible.
+
+**Deleted.** `Suggestion.starts`, `Suggestion.games`, `_Best`'s game count,
+`suggest.games()`, and Replace's `game_totals`. The 2026-11-30 entry's "Starts'
+M (on both pages) leaves it out" stays as history; it no longer applies, since
+there is no M. A started drop still removes today from the add's days, and the
+net counts that.
+
+**Alternatives.** Both numbers side by side (a tenth column on a phone, and
+"N of M" is what the owner asked to replace); net starts as the sort key
+(rejected above); the add's starts less the drop's (wrong when the add benches
+someone or a bench player covers the drop).
+
 ## 2026-12-10 — Smarter match suggestions
 
 **What.** Admin's review of a league-sheet row the cascade couldn't bind now

@@ -600,11 +600,21 @@ rank.
   writer's rule). A nameless line (a buyout) is listed without controls; an
   IR-labelled row below the block isn't listed (it may be a contact line). The
   confirm endpoint refuses any other row, and still accepts only a player on
-  the tab's Yahoo roster.
+  the tab's Yahoo roster. It also refuses a row whose key (normalized name and
+  position group) another row of the tab shares, listed or not: binding it
+  would put both rows on one player. The refusal, shown on the row in place of
+  its controls, names the rows by number only ("rows 9 and 22 read the same
+  (name and position); change one in the sheet").
+- **Rows the page doesn't list stay unseen.** Admin's "Unknown NHL teams"
+  warning reads only the listed rows' team cells. When a tab's only
+  discrepancy is unlisted rows, its badge says so by row number only ("Row 31,
+  outside the IR block, isn't matched (not shown)"); the roster and league
+  pages' "sheet differs" badges are unchanged.
 - **Suggestions: the top 3 of the tab's roster**, ranked after the whole tab's
   collision check, by a score in points: the **name**, 0–100 (the best of the
   roster-scope name score and *initial + surname*: "J. Smith" scores 90
-  against a J. whose surname's `fuzz.ratio` is at least 85); the **position**,
+  against a J. whose surname's `fuzz.ratio` is at least 85, comparing the
+  normalized text after the initial, so "J-Smith" scores 90 too); the **position**,
   +10 for a code the row shares with the player's Yahoo eligible positions,
   +4 for the same F / D / G group, -10 for a contradicting group; the **NHL
   team**, +10 when equal (a different team costs nothing, trades are common);
@@ -620,7 +630,8 @@ rank.
   A hint only, never a binding; zero or several hits give none.
 - **Choose from roster.** A select of every player on the roster by name,
   "Name · Pos · Team", with "(on row N)" for matched ones, posting to the same
-  confirm endpoint.
+  confirm endpoint. It starts on an empty "Pick a player" placeholder and is
+  required, so a stray tap binds no one.
 
 Seed the alias table from `alias_seed.json`. Every seed alias is also a test
 case.

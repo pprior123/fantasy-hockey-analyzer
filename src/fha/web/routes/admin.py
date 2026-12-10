@@ -56,7 +56,15 @@ from fha.services.league_sheet import (
     read_league_sheet,
     suggest_bindings,
 )
-from fha.services.match_review import TabReview, listed_rows, review_rows, review_tab
+from fha.services.match_review import (
+    TabReview,
+    hidden_note,
+    listed_rows,
+    review_rows,
+    review_tab,
+    shared_key,
+    unknown_teams,
+)
 from fha.services.settings import SettingsError, load_rating_settings, save_rating_settings
 from fha.services.sheet_auto import enabled, log_entries, set_enabled
 from fha.sources.league_sheet.models import LeagueSheetError
@@ -272,6 +280,8 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
         reports=[r for r in (data.reports if data else []) if r.team_key is not None],
         tab_reviews=_tab_reviews(data, aliases) if data else {},
         listed_rows=listed_rows,
+        hidden_note=hidden_note,
+        unknown_teams=unknown_teams,
         reviews=reviews[:REVIEW_LIMIT],
         reviews_total=len(reviews),
         dismissed=await dismissed(svc.repo),
@@ -456,6 +466,9 @@ async def sheet_confirm(
             raise InputError("that row isn't on the tab")
         if key not in {m.key for m in review_rows(report)}:
             raise InputError("that row isn't up for review")
+        shared = shared_key(report, key)
+        if shared is not None:
+            raise InputError(shared)
         team = data.view.team(report.team_key)
         if team is None or player_id not in team.player_ids:
             raise InputError("that player isn't on the tab's Yahoo roster")

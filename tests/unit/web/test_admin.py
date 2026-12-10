@@ -531,6 +531,131 @@ def test_confirming_a_matched_row_is_refused() -> None:
     }
 
 
+def test_the_chooser_starts_with_an_empty_placeholder_and_an_empty_pick_binds_nothing() -> None:
+    """SM-R1 F2: a stray tap on "Choose from roster" can't bind the first player."""
+    svc = make_services()
+    c = review_client(svc)
+    html = c.get("/admin").text
+    selects = re.findall(r'<select name="player_id"[^>]*>(.*?)</select>', html, re.S)
+    assert selects
+    for select in re.findall(r'<select name="player_id"[^>]*>(.*?)</select>', html, re.S):
+        first = re.search(r"<option[^>]*>", select)
+        assert first is not None
+        assert first.group(0) == '<option value="" selected>'
+    assert html.count('<option value="" selected>Pick a player</option>') == len(
+        re.findall(r'<select name="player_id"[^>]* required>', html)
+    )
+    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    form = {"tab": "Pinecone", "key": "zed nobody|F", "player_id": ""}
+    response = c.post("/admin/sheet/confirm", data=form, follow_redirects=False)
+    assert response.status_code == 400  # an empty field is a missing one: the 400 page
+    assert asyncio.run(svc.repo.get("league_sheet", "row_bindings")) == before
+    assert "zed nobody|F" in confirm_forms(c.get("/admin").text)
+
+
+SHARED_GRID = s.grid(
+    replace(
+        sheet_tab("Pinecone", TEAM1, [s.Player("Zed Nobody", "C", "TBL", 900_000)]),
+        below=[
+            s.IRRow("IR", s.Player("Ira Slot", "D", "TOR", 600_000)),
+            s.IRRow("Note"),
+            s.IRRow("IR", s.Player("Zed Nobody", "C", "TBL", 400_000)),
+        ],
+    )
+)
+
+
+def test_a_key_a_counted_row_shares_with_a_hidden_row_is_refused() -> None:
+    """SM-R1 F3: binding the key would put both rows on one player, so neither binds."""
+    svc = make_services()
+    c = client(svc)
+    upload_sheet(c, to_xlsx(SHARED_GRID))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    html = c.get("/admin").text
+    rows = [int(n) for n in re.findall(r"Row (\d+): <strong>Zed Nobody</strong>", html)]
+    assert len(rows) == 1  # the counted row; the hidden one isn't listed
+    [hidden] = [r.row for r in parse_sheet_rows(svc) if r.name == "Zed Nobody" and not r.counted]
+    message = (
+        f"rows {rows[0]} and {hidden} read the same (name and position); change one in the sheet"
+    )
+    assert f"Can't match it here: {message}." in html
+    assert "zed nobody|F" not in confirm_forms(html)
+    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    form = {
+        "tab": "Pinecone",
+        "key": "zed nobody|F",
+        "player_id": TEAM1.roster[-1].player.player_id,
+    }
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "error",
+        "text": f"Pinecone: {message}.",
+    }
+    after = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    assert after == before
+    assert "zed nobody|F" not in after["entries"]["Pinecone"]
+
+
+def parse_sheet_rows(svc: Any) -> tuple[Any, ...]:
+    stored = asyncio.run(load_league_sheet(svc.repo))
+    assert stored is not None
+    [tab] = [t for t in stored[0].tabs if t.name == "Pinecone"]
+    return tab.rows
+
+
+def test_a_hidden_rows_name_and_unknown_team_never_reach_the_page() -> None:
+    """SM-R1 F1: the Unknown NHL teams warning reads only rows the page lists."""
+    grid = s.grid(
+        replace(
+            sheet_tab("Pinecone", TEAM1, [s.Player("Zed Nobody", "C", "Qqshown", 900_000)]),
+            below=[
+                s.IRRow("IR", s.Player("Ira Slot", "D", "Qqinblock", 600_000)),
+                s.IRRow("Note"),
+                s.IRRow("IR", s.Player("Qqhiddenname", "C", "Qqhiddenteam", 400_000)),
+            ],
+        )
+    )
+    c = client()
+    upload_sheet(c, to_xlsx(grid))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    html = c.get("/admin").text
+    assert "Unknown NHL teams: Qqinblock, Qqshown." in html
+    assert "Qqhiddenname" not in html
+    assert "Qqhiddenteam" not in html
+
+
+def test_a_hidden_row_alone_is_the_badge_by_row_number() -> None:
+    """SM-R1 F6: a fully matched tab whose only unmatched row isn't listed."""
+    every = [
+        s.Player(e.player.name, e.player.display_position.split(",")[0], "", 1_000_000)
+        for e in TEAM1.roster
+    ]
+    grid = s.grid(
+        replace(
+            s.TeamTab("Pinecone", every[:-1]),
+            below=[  # the last player in the IR block, matched; the hidden row below it
+                s.IRRow("IR", every[-1]),
+                s.IRRow("Note"),
+                s.IRRow("IR", s.Player("Qqhiddenname", "C", "Qqteam", 1)),
+            ],
+        ),
+        sheet_tab("Maple", TEAM2),
+    )
+    svc = make_services()
+    c = client(svc)
+    upload_sheet(c, to_xlsx(grid))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    [hidden] = [r.row for r in parse_sheet_rows(svc) if r.name == "Qqhiddenname"]
+    html = c.get("/admin").text
+    section = html.split('id="discrepancies"')[1].split("</section>")[0]
+    assert section.count("<details") == 1  # Pinecone only
+    note = f"Row {hidden}, outside the IR block, isn&#39;t matched (not shown)"
+    assert f'<span class="badge">{note}</span>' in section
+    assert "needs a look" not in section
+    assert "(differs)" not in section
+    assert "Qqhiddenname" not in html
+    assert "Qqteam" not in html
+
+
 def test_a_bound_unrecognized_tab_and_cap_and_team_notes() -> None:
     stale = s.TeamTab("Stale", [s.Player("Ada Big", team="Hamilton")], cap_value=95_000_000)
     broken = s.TeamTab("Broken", [s.Player("Ada Big")], payroll_formula="=F7+F8")

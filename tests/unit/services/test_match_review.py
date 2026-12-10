@@ -9,11 +9,14 @@ from fha.services.league_sheet import TabReport, match_tab
 from fha.services.match_review import (
     Choice,
     TabReview,
+    hidden_note,
     listed_rows,
     outside,
     review_rows,
     review_tab,
+    shared_key,
     taken_rows,
+    unknown_teams,
 )
 from fha.sources.league_sheet.models import ParsedTab, SheetRow
 from fha.sources.yahoo.demo import demo_snapshot
@@ -125,6 +128,90 @@ def test_the_ir_block_bounds_are_inclusive() -> None:
     )
     report = match_tab(sheet, MINE, NO_ALIASES, {})
     assert [m.row.row for m in review_rows(report)] == [11, 13]
+
+
+# ---------------------------------------------------------------- a shared key (SM-R1 F3)
+
+
+def test_a_key_two_rows_share_is_refused_by_row_number() -> None:
+    """A counted row and a hidden one (or two review rows) read the same: binding the key
+    would put both on one player. The refusal names rows only, no cell content."""
+    sheet = tab(
+        row(7, "Zed Nobody"),
+        row(9, "Ann Other", "D"),
+        row(10, "Ann Other", "D"),
+        row(12, "Ann Other", "D", counted=False),
+        row(22, "Zed Nobody", counted=False),
+        ir_block=(11, 13),
+    )
+    report, review = reviewed(sheet, MINE, SNAP)
+    zed = "rows 7 and 22 read the same (name and position); change one in the sheet"
+    ann = "rows 9, 10 and 12 read the same (name and position); change one in the sheet"
+    assert shared_key(report, "zed nobody|F") == zed
+    assert shared_key(report, "ann other|D") == ann
+    assert {n: rv.shared for n, rv in review.reviews.items()} == {7: zed, 9: ann, 10: ann, 12: ann}
+
+
+def test_a_key_one_row_holds_is_not_shared() -> None:
+    report, review = reviewed(tab(row(7, "Zed Nobody"), row(8, "Zed Nobody", "D")), MINE, SNAP)
+    assert shared_key(report, "zed nobody|F") is None
+    assert shared_key(report, "nobody|F") is None
+    assert [rv.shared for rv in review.reviews.values()] == [None, None]
+
+
+# ---------------------------------------------------------------- unknown teams and the badge
+
+
+def test_unknown_teams_leave_out_rows_the_page_doesnt_list() -> None:
+    sheet = tab(
+        row(7, "A", nhl="Zeta"),
+        row(8, "B", nhl="Alpha"),
+        row(9, "C", nhl="TOR"),
+        row(10, "", nhl=""),
+        row(12, "D", nhl="Inblock", counted=False),
+        row(15, "E", nhl="Hidden", counted=False),
+        ir_block=(11, 13),
+    )
+    report = match_tab(sheet, MINE, NO_ALIASES, {})
+    assert "Hidden" in report.unknown_teams  # the shared report is unchanged
+    assert unknown_teams(report) == ("Alpha", "Inblock", "Zeta")
+
+
+def matched(*extra: SheetRow, payroll: int | None = None, cap: int | None = None) -> TabReport:
+    """MINE's four players, all matched, plus ``extra``."""
+    rows = [row(n, p.name, p.display_position, "TOR") for n, p in enumerate(MINE_PLAYERS, 7)]
+    sheet = replace(tab(*rows, *extra, ir_block=(12, 13)), payroll=payroll, cap=cap)
+    return match_tab(sheet, MINE, NO_ALIASES, {}, sheet_cap=cap)
+
+
+MINE_PLAYERS = (JOHN, JOEL, JAKE, MIKE)
+
+
+def test_a_hidden_row_alone_is_the_badge_by_row_number() -> None:
+    report = matched(row(31, "Pat Contact", counted=False))
+    assert report.has_discrepancies  # the shared aggregate is unchanged
+    assert hidden_note(report) == "Row 31, outside the IR block, isn't matched (not shown)"
+    two = matched(row(31, "Pat Contact", counted=False), row(33, "Lee Phone", counted=False))
+    assert hidden_note(two) == "Rows 31 and 33, outside the IR block, aren't matched (not shown)"
+
+
+def test_the_badge_note_is_none_with_a_visible_discrepancy_or_none_at_all() -> None:
+    hidden = row(31, "Pat Contact", counted=False)
+    assert not matched().has_discrepancies
+    assert hidden_note(matched()) is None
+    assert hidden_note(matched(hidden, row(12, "Ivan Hurt", counted=False))) is None
+    assert hidden_note(matched(hidden, row(20, "Zed Nobody"))) is None
+    assert hidden_note(matched(hidden, payroll=1)) is None  # payroll differs
+    capped = replace(matched(hidden, cap=1), sheet_cap=2)
+    assert capped.cap_differs
+    assert hidden_note(capped) is None
+    unrecognized = replace(tab(hidden), status="unrecognized", reason="no PAYROLL")
+    idle = match_tab(unrecognized, MINE, NO_ALIASES, {})
+    assert not idle.has_discrepancies  # every row unbound, none reported
+    assert hidden_note(idle) is None
+    short = match_tab(tab(row(7, "John Smith", "LW"), hidden), MINE, NO_ALIASES, {})
+    assert short.missing_from_tab
+    assert hidden_note(short) is None
 
 
 # ---------------------------------------------------------------- the outside players

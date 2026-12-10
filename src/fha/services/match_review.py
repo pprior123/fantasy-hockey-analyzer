@@ -9,6 +9,11 @@ binds a row or is stored; the owner confirms a pick through ``/admin/sheet/confi
   The page and the confirm endpoint share it.
 - ``listed_rows`` is the unbound rows the page may show: the review rows plus the
   nameless counted or in-block lines (a buyout), shown without controls.
+- ``shared_key`` is the rows that read the same as a review row (name and
+  position group): binding the key would put them all on one player, so the
+  confirm endpoint refuses and the page says so by row numbers.
+- ``unknown_teams`` and ``hidden_note`` keep a row the page doesn't list out of
+  the warning and the badge: its cells are never shown (SPEC §4a).
 - ``review_tab`` decorates one report: each review row's suggestions (ranked after
   the whole tab's collision check, so sheet order can't decide who is free), the
   hint, and the roster chooser.
@@ -33,6 +38,7 @@ class ReviewRow:
     match: RowMatch
     suggestions: tuple[Suggestion, ...]
     hint: Outside | None
+    shared: str | None = None  # why the row can't be confirmed (``shared_key``)
 
     @property
     def hint_team(self) -> str | None:
@@ -67,6 +73,47 @@ def listed_rows(report: TabReport) -> tuple[RowMatch, ...]:
 def review_rows(report: TabReport) -> tuple[RowMatch, ...]:
     """The rows up for review: listed, with a name, and a cascade result."""
     return tuple(m for m in listed_rows(report) if m.row.name.strip() and m.result is not None)
+
+
+def shared_key(report: TabReport, key: str) -> str | None:
+    """The refusal when more rows than one hold ``key`` (rows by number only)."""
+    rows = sorted(m.row.row for m in report.rows if m.key == key)
+    if len(rows) < 2:
+        return None
+    return f"rows {_numbers(rows)} read the same (name and position); change one in the sheet"
+
+
+def unknown_teams(report: TabReport) -> tuple[str, ...]:
+    """The team cells no NHL code matches, from the rows the page may show."""
+    return tuple(
+        sorted(
+            {
+                r.team
+                for r in report.tab.rows
+                if _shown(r, report) and r.team and canonical_team(r.team) is None
+            }
+        )
+    )
+
+
+def hidden_note(report: TabReport) -> str | None:
+    """The badge's text when the tab's only discrepancy is rows the page doesn't list."""
+    if report.missing_from_tab or report.payroll_differs or report.cap_differs:
+        return None
+    if listed_rows(report):
+        return None
+    hidden = sorted(r.row for r in report.not_on_roster)
+    if not hidden:
+        return None
+    if len(hidden) == 1:
+        return f"Row {_numbers(hidden)}, outside the IR block, isn't matched (not shown)"
+    return f"Rows {_numbers(hidden)}, outside the IR block, aren't matched (not shown)"
+
+
+def _numbers(rows: Sequence[int]) -> str:
+    """``9``, ``9 and 22``, ``9, 22 and 30``."""
+    text = [str(r) for r in rows]
+    return text[0] if len(text) == 1 else f"{', '.join(text[:-1])} and {text[-1]}"
 
 
 def taken_rows(report: TabReport) -> dict[str, list[int]]:
@@ -112,7 +159,7 @@ def review_tab(
         if others is None:
             others = outside(snapshot, team)
         hint = stale_hint(query, others, found.best_name, aliases)
-        reviews[m.row.row] = ReviewRow(m, found.top, hint)
+        reviews[m.row.row] = ReviewRow(m, found.top, hint, shared_key(report, m.key))
     chooser = tuple(
         Choice(c.player_id, _label(c.name, c.position, c.team, taken.get(c.player_id, [])))
         for c in sorted(roster, key=lambda c: (c.name, c.player_id))

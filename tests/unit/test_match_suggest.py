@@ -72,7 +72,9 @@ def test_the_weights_are_the_plans() -> None:
 # ---------------------------------------------------------------- the name score
 
 
-@pytest.mark.parametrize("row", ["J. Smith", "Smith, J.", "J Smith", "j smith"])
+@pytest.mark.parametrize(
+    "row", ["J. Smith", "Smith, J.", "J Smith", "j smith", "J-Smith", "J_Smith"]
+)
 def test_an_initial_and_surname_score_90(row: str) -> None:
     [only] = suggest(Query(row), [cand("1", "John Smith")], {}).top
     assert only.name_score == pytest.approx(90.0)

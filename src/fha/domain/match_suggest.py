@@ -133,7 +133,7 @@ def _initial_surname(names: Sequence[str], p: Candidate) -> float:
             len(first) == 1
             and rest
             and theirs.startswith(first)
-            and fuzz.ratio(surname(n), their_surname) >= SURNAME_RATIO
+            and fuzz.ratio(rest, their_surname) >= SURNAME_RATIO
         ):
             return INITIAL_SURNAME
     return 0.0

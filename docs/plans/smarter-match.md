@@ -238,6 +238,19 @@ checked each one against the code. Report: `fha-team/docs/reports/SM-P1-quality-
 | F4 | Medium | Run the ranking and the outside lookup only for Admin; `tab_reports` runs on page loads and in the writer. | Confirmed: callers at `league_view.py:302` and `services/sheet_update.py:92`; `match` scores every candidate on a miss (:232-235). | **Accepted.** §0.6: Admin-only decoration, `tab_reports` unchanged, and the hint avoids `match`. |
 | F5 | Low | The worked numbers are wrong (Jake 70.67 edges Joel 70), and the position split needs precise codes. | Accepted on quality-mgr's rapidfuzz run; `position_group` gives groups only (`names.py:252`). | **Accepted.** The worked example is corrected (John, Jake, Joel); §0.3 gives the code mapping, with `position_group` unchanged. |
 
+SM-R1 (quality-mgr, 2026-12-10, at `00d41ea`): **changes needed**, 6 findings (4 Medium, 2 Low). team-lead checked
+each one against the code and accepted all six; the fix round is SM-3. Report:
+`fha-team/docs/reports/SM-R1-quality-mgr.md`; the log is on PR #37.
+
+| # | Severity | Finding | Checked | Resolution (SM-3) |
+|---|---|---|---|---|
+| F1 | Medium | An out-of-block row's team cell shows under "Unknown NHL teams" (`league_sheet.py:284`, `admin.html:137`). | Confirmed: `unknown_teams` reads every row. | **Accepted.** Admin lists unknown teams from counted and in-block rows only (`match_review.unknown_teams`); tests with synthetic NAME and TEAM markers. The parser and stored sheet keeping the hidden row's fields predates this PR: tracked separately. |
+| F2 | Medium | The chooser submits a player the owner never picked (`admin.html:163-165`). | Confirmed. | **Accepted.** An empty, selected, `required` placeholder; an empty post binds nothing. |
+| F3 | Medium | A key shared with another row reports success but stays unresolved (`routes/admin.py:456-458`, `league_sheet.py:295-314`). | Confirmed: a shared key binds both rows, then the collision check contests both. | **Accepted.** The confirm refuses a key held by more than one row, naming the rows by number; `match_tab` unchanged. |
+| F4 | Medium | `docs/DECISIONS.md` conflicts with `main`. | Confirmed. | **Accepted.** `main` merged, both 2026-12-10 entries kept, gates on the merge. |
+| F5 | Low | `J-Smith` / `J_Smith` miss the initial + surname score (`match_suggest.py:131-136`). | Confirmed. | **Accepted.** The text after the initial is compared to the player's normalized surname; mutmut rerun. |
+| F6 | Low | "needs a look" with nothing listed (a hidden row only). | Confirmed. | **Accepted.** A row-number-only badge for a hidden row; the shared aggregate for other pages unchanged. |
+
 ## 5. Implementation notes
 
 **SM-1** (`f705230`, the domain):
@@ -263,3 +276,19 @@ checked each one against the code. Report: `fha-team/docs/reports/SM-P1-quality-
 - `position_codes` now matches "left wing(er)" / "right wing(er)" as whole words (SM-1 replaced substrings, so
   "Left Winger" became `lwer` and read nothing). mutmut on `fha.domain.match_suggest*`: 203 of 203
   killed.
+
+**SM-3** (the SM-R1 fix round):
+- `main` is merged first, as its own commit; DECISIONS keeps Net starts, then Smarter match suggestions.
+- `match_review.shared_key(report, key)`: the refusal when two or more of the tab's rows (listed or not) hold the
+  key, e.g. "rows 9 and 22 read the same (name and position); change one in the sheet". The confirm endpoint
+  raises it after the review-row check; `ReviewRow.shared` carries it, and Admin shows "Can't match it here: …"
+  in place of the row's hint, suggestions and chooser.
+- The chooser starts with `<option value="" selected>Pick a player</option>` and is `required`. An empty
+  `player_id` is a missing form field: the 400 page, nothing bound.
+- `match_review.unknown_teams(report)` reads only listed rows; `TabReport.unknown_teams` is unchanged and
+  `admin.html` is its only renderer (the CSV import's "Unknown teams" is the free-agent report's own list).
+- `match_review.hidden_note(report)`: when nothing visible differs (no roster player missing, no listed row,
+  payroll and cap equal) and unlisted rows are unbound, the badge reads "Row 31, outside the IR block, isn't
+  matched (not shown)" ("Rows 31 and 33, …, aren't …" for several). "Outside", not "below": with no IR block,
+  every uncounted row is unlisted.
+- `_initial_surname` compares `rest` to the player's surname, so `J-Smith` and `J_Smith` score 90.

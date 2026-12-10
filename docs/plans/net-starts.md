@@ -1,6 +1,7 @@
 # Plan: show the net change in my team's starts for a swap
 
-Status: **draft**, 2026-12-10, waiting for quality-mgr's plan review (NS-P1). The owner needs no review of plans.
+Status: **approved**, 2026-12-10, after quality-mgr's plan review (NS-P1: ready with changes, 3 findings, all
+accepted; triage in §4). The owner needs no review of plans.
 
 ## The request
 
@@ -102,8 +103,9 @@ Tests (`tests/unit/test_lineup.py`), written first and failing:
 - Worked examples A and B as named unit tests, plus an open-spot case (C).
 - A case where the add has no game on a day the drop plays: the net counts that day.
 
-Existing positional `SwapGain(...)` constructions in `tests/unit/services/test_suggest.py` (:675, :683) get the new
-field. This is the only change outside `test_lineup.py` in this phase.
+The existing positional `SwapGain(...)` constructions get the new field: `tests/unit/test_lineup.py:291` (net 0), and
+`tests/unit/services/test_suggest.py:675` (+1) and :683 (0) (NS-P1). Those two are the only changes outside
+`test_lineup.py` in this phase. `SwapGain.starts` stays: it is the add's own starts, part of the domain result.
 
 mutmut on `fha.domain.lineup*` (`rm -rf mutants` first). Every status other than `killed` is a survivor: hand-check
 it (memory file `mutmut-pitfalls.md`), then kill it or justify it in the report.
@@ -121,17 +123,32 @@ it (memory file `mutmut-pitfalls.md`), then kill it or justify it in the report.
 - `src/fha/web/format.py`: the `net_starts` filter, registered beside `week_plus`.
 - `suggest.html`:
   - The Starts header becomes **Net starts**, and the cell becomes `s.net_starts|net_starts`, with `good` above 0.
-  - The muted note (:18) adds: "Net starts is your team's starts that week with the swap minus without it: the
-    add's starts, less the drop's and anyone he benches. Fills lists the add's own starts."
+  - The muted note (:18) adds: "Net starts is your team's starts that week with the swap minus without it, in your
+    best daily lineups. Fills lists the add's own starts." (NS-P1 F2: no "the add's starts, less the drop's and
+    anyone he benches": a bench player can take the drop's slot, so that breakdown is wrong.)
 - `replace.html`:
   - The header becomes **Net starts**, and the cell becomes `g.net_starts|net_starts` (dash when there's no `g`).
-  - The week note (:39) adds the same sentence, without the Fills part.
-- Tests:
-  - `tests/unit/services/test_suggest.py`: the `games()` assertions go. The "Starts' M" test (:686-697) is
-    rewritten to pin `net_starts` with a started drop. One `rank` test pins worked example B: the row is listed,
-    with a positive gain and `net_starts == -2`.
-  - `tests/unit/web/test_suggest_page.py`: the header (:265), the cell text for `+N`, `0` and `-N`, the dash on an
-    unpriced Replace row (:357), the column comments (:268, :555) and the M test (:504) are updated to the net.
+  - The week note (:39) adds the same first sentence.
+- `suggest.py:376`: `replace_gains`' docstring ("Replace's Week + and Starts") says Week + and Net starts.
+- Tests (NS-P1 F1, F3):
+  - `tests/unit/services/test_suggest.py`:
+    - `games` goes from the import (:26), and `test_games_counts_the_teams_games_over_the_horizon` (:569) goes.
+    - Every reader of the deleted `Suggestion` fields moves to `net_starts`. Use `len(s.filled)` where a test pins
+      the add's own starts, and keep the Fills assertions for his dates. That covers :248, :476 (the direct-solve
+      rank oracle also sums team starts and compares the chosen pair's net), :656, :695, :715, :726, :738 and :758.
+    - `games(...)` assertions in other tests (for example :662, :676-678) go. The candidate-visibility assertions
+      (`add_candidates`) stay.
+    - The "Starts' M" test (:686-697) is rewritten to pin `net_starts` with a started drop.
+    - One `rank` test pins worked example B: the row is listed, with a positive gain and `net_starts == -2`.
+  - `tests/unit/web/test_suggest_page.py`:
+    - The header (:265), the cell text for `+N`, `0` and `-N`, the dash on an unpriced Replace row (:357) and the
+      column comments (:268, :555) are updated. The same-pair test (:555) compares Week + and Net starts directly.
+    - `starts_m` (:503) goes. The three tests that used it (:514, :560, :582) can't read a game count any more, and
+      a game coming off the add's schedule doesn't always cost a team start, so they don't compare net numbers.
+      They keep their visibility and horizon-text assertions (who is listed with which drop, "today counts only
+      games that haven't started", "No free agent can play that week."). The lock-boundary numbers move to
+      service tests on a controlled roster and slate: at `start_utc == now` the game counts as started, so it
+      leaves the add's days and a one-slot net drops by one, and a started drop removes today.
   - A `format` test pins `net_starts` for -1, 0 and 2.
 - Docs:
   - SPEC §7.2 (:666-670 Replace, :691-694 Suggest): "Starts ("3 of 4") ..." becomes the net starts definition. The
@@ -159,7 +176,18 @@ recorded here and in DECISIONS.
 
 ## 4. Review triage
 
-(NS-P1, to come.)
+NS-P1 (quality-mgr, 2026-12-10, at `11836a4`): **ready with changes**, 3 findings. Each was checked against the
+code by team-lead. Report: `fha-team/docs/reports/NS-P1-quality-mgr.md`; the log is on PR #35.
+
+| # | Severity | Finding | Checked | Resolution |
+|---|---|---|---|---|
+| F1 | Medium | Replace's M parser `starts_m` (`test_suggest_page.py:503`) feeds three lock-boundary tests (:536, :569, :603) whose `- 1` / `== 1` comparisons don't hold for a net: an add who only benches a starter nets 0, and a different drop has different starts. | Confirmed: the three tests assert `at[name] == before[name] - 1`, `started[name] == late[name] - 1` and `idle[name] == 1`. | **Accepted.** Phase 2: `starts_m` goes. The tests keep their visibility and text assertions, and the lock-boundary numbers move to controlled service tests. |
+| F2 | Low | The note "the add's starts, less the drop's and anyone he benches" is wrong when a bench player takes the drop's slot (`lineup.py:200` keeps every teammate in `rest`). | Confirmed: `rest` is the roster less the drop, re-optimised, so B covers. | **Accepted.** Both notes state the team-totals definition only. |
+| F3 | Low | Test readers of the deleted fields and `games()` aren't all listed: the import (:26), `test_games_counts...` (:569), and `.starts`/`.games` at :248, :476, :715, :726, :738, :758. | Confirmed by grep. Also :656 and :695. | **Accepted.** All listed in phase 2. Phase 1 also updates `test_lineup.py:291`. |
+
+The review's verified points (Week + already nets the drop on every day; the tuples are right in every `_with_add`
+branch; the solver reaches maximum cardinality; worked examples A and B; the deletions are safe; SPEC lines :668 and
+:692-693) need no change. Its note on `replace_gains`' docstring is added to phase 2.
 
 ## 5. Implementation notes
 

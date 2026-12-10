@@ -268,8 +268,9 @@ planner boundary (TO-P2 F8).
      JSON: a per-document counter.
    - One service helper, "update a document by a function, retrying on conflict".
    - Every writer of `ROW_BINDINGS` and `TAB_BINDINGS` moves onto it, each applying only its own key changes to
-     the current entries: `bind_tab` (both documents), `tab_reports` (bind once: add a new match only where the
-     current entry is unbound or holds the same player), `confirm_row`, `bind_written_rows`.
+     the current entries: `bind_tab` (both documents), `tab_reports` (it matches on its snapshot and writes a key
+     only where the current entry still equals the snapshot's, so a key changed meanwhile is left for the next
+     page load; this keeps today's rebinding of a player who left the roster), `confirm_row`, `bind_written_rows`.
    - Tests:
      - the storage contract for the conditional put, also against the Firestore emulator;
      - the TO-P4 interleaving, deterministic: a page reads old bindings, a competing writer commits, then the page

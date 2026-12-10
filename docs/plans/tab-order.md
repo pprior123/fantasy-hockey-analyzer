@@ -107,7 +107,14 @@ that's not needed anymore".
    - **Pinned:** only nameless salary lines (buyouts). They aren't slots and keep their place.
    - **Fill:** players take the slots in row order, and leftover slots are blank, so blank rows end up after the
      players.
-   - **IR block:** tidied in place, not reordered.
+   - **IR block:** tidied in place, not reordered. **IR slots are fixed (the owner, 2026-12-10: "order doesn't
+     matter except for IR slots"):** arranging never moves a player into, out of or between IR rows, and never
+     moves a counted player into an IR row; the slots are counted rows and the range's `blank_rows` only, never
+     `empty_ir_rows`. A player goes to or from IR only by roster sync, from his Yahoo status, and arranging runs
+     only when sync has nothing to do (§0.3). The IR block sits right below the PAYROLL range, outside it
+     (`parse.py:249` `_ir_block`; SPEC §4a), which matches the owner's "IR shouldn't be included in total salary
+     calc" (2026-12-10): crossing that boundary changes his payroll, so only sync may do it. Arranging never writes
+     the IR label cells (column A), so the block and the totals are unchanged.
    - **Rebinds:** one per row whose `row_key` changes, carrying the player and the source binding's `how`. They are
      part of the plan and covered by the digest.
    - An arranged tab plans no edits (idempotent).
@@ -241,10 +248,13 @@ planner boundary (TO-P2 F8).
      - a skipped row with a position formula is never written;
      - two players whose final keys collide;
      - a stored key for another player;
-     - `C,LW`, an unknown position, and salary ties.
+     - `C,LW`, an unknown position, and salary ties;
+     - an IR block with players and an empty IR row: each IR player keeps his row, and no counted player lands in
+       an IR row.
    - Hypothesis properties:
      - each player's four cells end up in exactly one slot;
      - pinned lines and non-slot rows are never edited;
+     - every IR row keeps its player (only its text is tidied);
      - PAYROLL is unchanged;
      - arranging twice gives no edits;
      - `guard` passes.

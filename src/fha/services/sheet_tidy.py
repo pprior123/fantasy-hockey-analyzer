@@ -1,0 +1,334 @@
+"""Tidying the owner's tab, and consent to keep it in order (plan
+docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-4b.
+
+- ``preview_tidy``: the arrange plan from one fresh read, signed by a digest
+  that covers ``kind``, the edits, rebinds and refusals, and the identities
+  (the spreadsheet's hash, the tab's title and Google ``sheet_id``, the team,
+  ``binding_rev``).
+- ``confirm_tidy`` ("Tidy and keep in order"): re-reads and re-plans, refuses
+  on a digest mismatch, writes through ``write_arrange``, and saves consent
+  only after a full success.
+- ``keep_in_order`` (a tab already in order): the same re-read and digest, then
+  consent, with no Google write.
+- ``consent_holds`` and ``withdraw_consent``.
+
+Consent lives in the tab-bindings document beside ``binding_rev``, so it is
+saved by one compare-and-set that also checks the binding it was given for.
+Every entry point but the withdrawal refuses while ``ARRANGE_ENABLED`` is False:
+turning consent off is always allowed. The spreadsheet ID itself is never
+stored, only its SHA-256.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass, replace
+from typing import Any
+
+from fha.services import sheet_arrange
+from fha.services.clock import Clock
+from fha.services.documents import update_document
+from fha.services.league_sheet import BINDING_REV, COLLECTION, TAB_BINDINGS
+from fha.services.sheet_arrange import ArrangeUpdate, prepare_arrange, write_arrange
+from fha.services.sheet_update import (
+    BLOCKED,
+    WriteJournal,
+    WriteResult,
+    _storage_failed,
+)
+from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet
+from fha.sources.league_sheet.source import LeagueSheetSource
+from fha.sources.league_sheet.writer import BeforePost, LeagueSheetWriter
+from fha.sources.yahoo.models import LeagueSnapshot
+from fha.storage.repository import Repository, RepositoryError
+
+CONSENT = "arrange_consent"  # a field of the tab-bindings document
+DISABLED = "ordering isn't enabled yet"
+CHANGED = "the tab or your roster changed since the preview. Check the new preview."
+
+
+def spreadsheet_hash(spreadsheet_id: str) -> str:
+    """What is stored for the spreadsheet: its ID's SHA-256, never the ID."""
+    return hashlib.sha256(spreadsheet_id.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class Identity:
+    """What consent and the digest are bound to (§0.5)."""
+
+    spreadsheet: str  # spreadsheet_hash of the configured sheet
+    tab: str
+    sheet_id: int  # Google's tab ID, from the fresh read
+    team_key: str
+    binding_rev: int
+
+
+@dataclass(frozen=True)
+class TidyPreview:
+    """The arrange plan and its digest, or why there is none."""
+
+    update: ArrangeUpdate | None
+    digest: str | None = None
+    consent: bool = False  # consent is stored and holds for this read
+    problem: str | None = None
+    problem_code: str | None = None
+
+
+def enabled() -> bool:
+    return sheet_arrange.ARRANGE_ENABLED  # read at call time: tests patch it
+
+
+def digest(update: ArrangeUpdate, identity: Identity) -> str:
+    """A SHA-256 of the plan the owner sees and the identities it is for."""
+    plan = update.plan
+    state = {
+        "kind": "arrange",
+        "identity": asdict(identity),
+        "payroll": update.sync.tab.payroll if update.sync.tab is not None else None,
+        "changes": [asdict(c) for c in plan.changes] if plan is not None else None,
+        "edits": [asdict(e) for e in plan.edits] if plan is not None else None,
+        "rebinds": [asdict(r) for r in plan.rebinds] if plan is not None else None,
+        "refusals": list(plan.refusals) if plan is not None else None,
+        "problem": update.problem,
+    }
+    blob = json.dumps(state, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
+# ---------------------------------------------------------------- identities and consent
+
+
+async def _bindings_doc(repo: Repository) -> dict[str, Any]:
+    return await repo.get(COLLECTION, TAB_BINDINGS) or {}
+
+
+def _identity(
+    doc: dict[str, Any], spreadsheet_id: str, sheet: ParsedSheet, tab: str, team_key: str
+) -> Identity | None:
+    """The identities as they hold now, or None when the tab isn't bound to
+    ``team_key`` or has no Google tab ID in ``sheet``."""
+    found = next((t for t in sheet.tabs if t.name == tab), None)
+    if found is None or found.sheet_id is None or doc.get("entries", {}).get(tab) != team_key:
+        return None
+    return Identity(
+        spreadsheet_hash(spreadsheet_id),
+        tab,
+        found.sheet_id,
+        team_key,
+        int(doc.get(BINDING_REV, 0)),
+    )
+
+
+def _stored(doc: dict[str, Any]) -> Identity | None:
+    consent = doc.get(CONSENT)
+    if consent is None:
+        return None
+    return Identity(
+        consent["spreadsheet"],
+        consent["tab"],
+        consent["sheet_id"],
+        consent["team_key"],
+        consent["binding_rev"],
+    )
+
+
+def _update_identity(
+    doc: dict[str, Any], spreadsheet_id: str, update: ArrangeUpdate, snapshot: LeagueSnapshot
+) -> Identity | None:
+    """The identities of the plan's read: its tab, the owner's team, ``doc``'s binding."""
+    tab, mine = update.sync.tab, snapshot.my_team
+    if update.sheet is None or tab is None or mine is None:
+        return None
+    return _identity(doc, spreadsheet_id, update.sheet, tab.name, mine.team_key)
+
+
+async def consent_holds(
+    repo: Repository, spreadsheet_id: str, sheet: ParsedSheet, tab: str, team_key: str
+) -> bool:
+    """Consent is stored and every identity it was given for still holds: the
+    configured spreadsheet, the binding's tab, team and ``binding_rev``, and the
+    tab's ``sheet_id`` in ``sheet`` (a fresh read)."""
+    doc = await _bindings_doc(repo)
+    now = _identity(doc, spreadsheet_id, sheet, tab, team_key)
+    return now is not None and _stored(doc) == now
+
+
+async def _save_consent(repo: Repository, identity: Identity, since: float) -> bool:
+    """Store consent for ``identity``, only while its binding and ``binding_rev``
+    still hold, in the same compare-and-set. False if they no longer do."""
+    held = True
+
+    def save(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+        nonlocal held
+        doc = doc or {}
+        held = (
+            doc.get("entries", {}).get(identity.tab) == identity.team_key
+            and int(doc.get(BINDING_REV, 0)) == identity.binding_rev
+        )
+        if not held:
+            return None
+        return {**doc, CONSENT: {**asdict(identity), "since": since}}
+
+    await update_document(repo, COLLECTION, TAB_BINDINGS, save)
+    return held
+
+
+async def withdraw_consent(repo: Repository) -> bool:
+    """Turn "Keep my tab in order" off. True if consent was stored."""
+
+    def withdraw(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+        if doc is None or CONSENT not in doc:
+            return None
+        return {k: v for k, v in doc.items() if k != CONSENT}
+
+    return await update_document(repo, COLLECTION, TAB_BINDINGS, withdraw)
+
+
+# ---------------------------------------------------------------- the entry points
+
+
+async def preview_tidy(
+    repo: Repository,
+    clock: Clock,
+    source: LeagueSheetSource,
+    snapshot: LeagueSnapshot,
+    spreadsheet_id: str,
+) -> TidyPreview:
+    """The Tidy page's plan from one fresh read, and its digest.
+
+    ``snapshot``: a roster fetched fresh (``prepare_arrange``'s contract). A failed
+    read (``LeagueSheetError``) or storage failure (``RepositoryError``) is raised
+    for the caller to word."""
+    if not enabled():
+        return TidyPreview(None, problem=DISABLED.capitalize() + ".", problem_code="arrange_off")
+    update = await prepare_arrange(repo, clock, source, snapshot)
+    if update.problem is not None or update.plan is None:
+        return TidyPreview(update, problem=update.problem, problem_code=update.problem_code)
+    doc = await _bindings_doc(repo)
+    identity = _update_identity(doc, spreadsheet_id, update, snapshot)
+    if identity is None:
+        return TidyPreview(
+            update,
+            problem="Your tab's binding or its Google tab ID can't be confirmed. Read the "
+            "sheet again (Admin).",
+            problem_code="problem_identity",
+        )
+    return TidyPreview(update, digest(update, identity), consent=_stored(doc) == identity)
+
+
+async def confirm_tidy(
+    repo: Repository,
+    clock: Clock,
+    source: LeagueSheetSource,
+    writer: LeagueSheetWriter,
+    snapshot: LeagueSnapshot,
+    spreadsheet_id: str,
+    expected: str,
+    *,
+    before_post: BeforePost | None = None,
+    deadline: float | None = None,
+) -> WriteResult:
+    """ "Tidy and keep in order": re-read, re-plan, and write only the plan whose
+    digest is ``expected`` (the preview's), through ``write_arrange``. Consent is
+    saved only on a full success (``kind="written"``, no code), never on
+    ``ordering_unverified`` or a tab that turned out already in order."""
+    if not enabled():
+        return _disabled()
+    checked: Identity | None = None
+
+    async def before_write(update: ArrangeUpdate) -> str | None:
+        nonlocal checked
+        identity = _update_identity(await _bindings_doc(repo), spreadsheet_id, update, snapshot)
+        if identity is None or digest(update, identity) != expected:
+            return "tab_changed"
+        checked = identity
+        return None
+
+    async def before_rebind(after: ParsedSheet) -> str | None:
+        # consent's identities, re-checked on the read-back before the rebinds persist
+        doc = await _bindings_doc(repo)
+        now = (
+            None
+            if checked is None
+            else _identity(doc, spreadsheet_id, after, checked.tab, checked.team_key)
+        )
+        return None if now is not None and now == checked else "binding_changed"
+
+    result = await write_arrange(
+        repo,
+        clock,
+        source,
+        writer,
+        snapshot,
+        by="manual",
+        before_write=before_write,
+        before_rebind=before_rebind,
+        before_post=before_post,
+        deadline=deadline,
+    )
+    if result.kind == "refused" and result.code == "tab_changed":
+        return replace(result, message=f"Nothing was written: {CHANGED}")
+    if result.kind != "written" or result.code is not None or checked is None:
+        return result
+    try:
+        saved = await _save_consent(repo, checked, clock.now())
+    except RepositoryError:
+        saved = False
+    if saved:
+        return replace(result, message=result.message + " The app will keep it in order.")
+    return replace(
+        result,
+        code="consent_unsaved",
+        message=result.message + ' "Keep in order" wasn\'t turned on: open Tidy my tab again.',
+    )
+
+
+async def keep_in_order(
+    repo: Repository,
+    clock: Clock,
+    source: LeagueSheetSource,
+    snapshot: LeagueSnapshot,
+    spreadsheet_id: str,
+    expected: str,
+) -> WriteResult:
+    """ "Keep in order" for a tab already in order: re-read and re-plan to the same
+    digest (``expected``, the preview's), then save consent. No Google write."""
+    if not enabled():
+        return _disabled()
+    try:
+        blocked = await WriteJournal(repo, "manual", "arrange").blocker(clock.now())
+        if blocked is not None:
+            return WriteResult("refused", f"Nothing was saved: {BLOCKED[blocked]}.", blocked)
+        update = await prepare_arrange(repo, clock, source, snapshot)
+    except LeagueSheetError as e:
+        return WriteResult(
+            "unreadable",
+            f"Nothing was saved: the sheet couldn't be read ({e}).",
+            "sheet_unreadable",
+        )
+    except RepositoryError:
+        return _storage_failed()
+    plan = update.plan
+    if update.problem is not None or plan is None:
+        return WriteResult("refused", f"Nothing was saved: {update.problem}", update.problem_code)
+    if not plan.ok:
+        refusal = plan.refusals[0]
+        return WriteResult("refused", f"Nothing was saved: {refusal}", "refusal", refusal=refusal)
+    try:
+        identity = _update_identity(await _bindings_doc(repo), spreadsheet_id, update, snapshot)
+        same = identity is not None and digest(update, identity) == expected
+        if plan.edits or plan.rebinds or identity is None or not same:
+            return WriteResult("refused", f"Nothing was saved: {CHANGED}", "tab_changed")
+        saved = await _save_consent(repo, identity, clock.now())
+    except RepositoryError:
+        return _storage_failed()
+    if not saved:
+        return WriteResult("refused", f"Nothing was saved: {CHANGED}", "tab_changed")
+    tab = update.sync.tab
+    name = tab.name if tab is not None else "Your tab"
+    return WriteResult("up_to_date", f"{name} is in order. The app will keep it in order.")
+
+
+def _disabled() -> WriteResult:
+    return WriteResult("refused", f"Nothing was written: {DISABLED}.", "arrange_off")

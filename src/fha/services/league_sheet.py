@@ -37,7 +37,8 @@ from fha.storage.repository import Repository
 
 COLLECTION = "league_sheet"
 LATEST = "latest"  # {"read_at", "sheet"}
-TAB_BINDINGS = "tab_bindings"  # {"entries": {tab name: team_key}}
+TAB_BINDINGS = "tab_bindings"  # {"entries": {tab name: team_key}, "binding_rev", "arrange_consent"}
+BINDING_REV = "binding_rev"  # +1 on every bind and unbind (plan tab-order §0.5)
 ROW_BINDINGS = "row_bindings"  # {"entries": {tab name: {row key: {"player_id", "how"}}}}
 MIN_OVERLAP = 0.5  # share of a tab's rows that must match a roster to suggest it
 
@@ -187,7 +188,16 @@ async def bind_tab(repo: Repository, tab: str, team_key: str | None) -> None:
         # The tab's rows were matched against the old roster.
         return rows if rows.pop(tab, None) is not None else None
 
-    if await _update_entries(repo, TAB_BINDINGS, bind):
+    def counted(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+        # binding_rev counts every bind and unbind, in the same compare-and-set, so a
+        # competing writer can't lose an increment (plan tab-order §0.5).
+        entries = bind(dict(doc["entries"]) if doc is not None else {})
+        if entries is None:
+            return None
+        rev = int((doc or {}).get(BINDING_REV, 0)) + 1
+        return {**(doc or {}), "entries": entries, BINDING_REV: rev}
+
+    if await update_document(repo, COLLECTION, TAB_BINDINGS, counted):
         await _update_entries(repo, ROW_BINDINGS, forget)
 
 

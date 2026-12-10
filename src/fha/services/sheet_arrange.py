@@ -123,6 +123,9 @@ def _arranged(
 # ---------------------------------------------------------------- the write
 
 BeforeArrange = Callable[[ArrangeUpdate], Awaitable[str | None]]
+# The read-back's sheet in; a code if the rebinds must not be persisted (consent's
+# identities no longer hold, §0.6), or None.
+BeforeRebind = Callable[[ParsedSheet], Awaitable[str | None]]
 
 
 async def write_arrange(
@@ -134,6 +137,7 @@ async def write_arrange(
     *,
     by: AttemptSource,
     before_write: BeforeArrange | None = None,
+    before_rebind: BeforeRebind | None = None,
     before_post: BeforePost | None = None,
     deadline: float | None = None,
 ) -> WriteResult:
@@ -143,8 +147,10 @@ async def write_arrange(
 
     ``snapshot``: a roster fetched fresh (``prepare_arrange``'s contract).
     ``before_write`` is the caller's last word on the plan (the preview's digest,
-    consent): a code refuses. The entry points check ``ARRANGE_ENABLED``; this
-    function doesn't."""
+    consent): a code refuses. ``before_rebind`` gets the verified read-back and
+    is the last word before the rebinds are persisted: a code leaves them unsaved
+    and is the result's code (written, the cells verified). The entry points
+    check ``ARRANGE_ENABLED``; this function doesn't."""
     try:
         update = await prepare_arrange(repo, clock, source, snapshot)
     except LeagueSheetError as e:
@@ -189,22 +195,31 @@ async def write_arrange(
         why = await _arranged_wrong(repo, snapshot, update, plan, tab, layout, after)
         if why is not None:
             return _unverified(written, why)
-        conflicts = await move_row_bindings(
-            repo, tab.name, plan.rebinds, update.bindings, update.hows
-        )
         changes = tuple(f"{c.action} {c.name}" for c in plan.changes)
-        if conflicts:
-            log.warning("sheet arrange: rebinds not persisted, %d key(s) changed", len(conflicts))
+
+        def unsaved(code: str, why: str) -> WriteResult:
             return WriteResult(
                 "written",
-                f"Written: {written} cells on {tab.name}, but the ordering isn't verified: a "
-                "row's binding changed during the write, and that change stands. Open Tidy "
-                "my tab again.",
-                "ordering_unverified",
+                f"Written: {written} cells on {tab.name}, but the ordering isn't verified: "
+                f"{why}. Open Tidy my tab again.",
+                code,
                 attempted=written,
                 applied="yes",
                 payroll=tab.payroll,
                 changes=changes,
+            )
+
+        if before_rebind is not None and (code := await before_rebind(after)) is not None:
+            log.warning("sheet arrange: rebinds not persisted (%s)", code)
+            return unsaved(code, "the tab or its binding changed during the write")
+        conflicts = await move_row_bindings(
+            repo, tab.name, plan.rebinds, update.bindings, update.hows
+        )
+        if conflicts:
+            log.warning("sheet arrange: rebinds not persisted, %d key(s) changed", len(conflicts))
+            return unsaved(
+                "ordering_unverified",
+                "a row's binding changed during the write, and that change stands",
             )
         return WriteResult(
             "written",

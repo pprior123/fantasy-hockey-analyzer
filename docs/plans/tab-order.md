@@ -443,8 +443,8 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
   - **For TO-4:** the Update preview still shows the generic "earlier write" warning and a live confirm when an
     arrange attempt is unresolved; the confirm then refuses. TO-4 makes the preview say "an ordering write isn't
     confirmed yet" and disable the confirm.
-  - **For TO-3c:** the sync lost-answer check no longer persists automatic matches; the read-back after it still
-    does, until TO-3c's non-persisting pass.
+  - The sync lost-answer check no longer persists automatic matches (it reads values only). The sync read-back
+    after it still does, as today; TO-3c's non-persisting pass is for the arrange read-back only (§0.8).
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

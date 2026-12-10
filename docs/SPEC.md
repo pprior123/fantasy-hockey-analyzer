@@ -665,8 +665,8 @@ A season label and toggle per §5.
      week chosen, Replace lists every free agent the suggester would consider
      (a skater at C, LW, RW or D, not out, with a game that week he could
      play for you), at any position, since Week + is position-free. **Week +**
-     and **Starts** columns price each one swapped for this drop, and rows sort
-     by Week +. The week's days start today, under the same rules as Suggest
+     and **Net starts** columns price each one swapped for this drop, and rows
+     sort by Week +. Net starts is defined under Suggest adds below. The week's days start today, under the same rules as Suggest
      adds below: when this drop's game today has started, a free agent whose
      only game that week is today isn't listed. A goalie or an IR-slot drop
      has no week chips: goalies aren't in the lineup model, and an
@@ -689,8 +689,12 @@ A season label and toggle per §5.
      - a **Gaps** table: the starting slots the best lineup leaves empty each
        day (today: among the slots no started player holds);
      - the **top 10 adds**. Each shows its best drop (or "open spot" when the
-       roster has room), Week +, Starts ("3 of 4": M is the add's game days
-       he could play for you with that drop), Fills ("Sat C, Mon D"),
+       roster has room), Week +, **Net starts** (`+2`, `0`, `-1`: the team's
+       starts over the planned days with the swap minus without it, in the
+       best daily lineups, from the same solves as Week +, over every planned
+       day; so the drop's lost starts and anyone the add benches count;
+       skaters only; shown, never ranked by), Fills ("Sat C, Mon D": the add's
+       own starts, so Fills can list two days beside a net of 0),
        the drop's status badge, a mark when the cap fit is unknown, and a
        Replace link for that drop and week.
 

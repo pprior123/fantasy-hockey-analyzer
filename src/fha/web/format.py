@@ -124,6 +124,11 @@ def week_plus(gain: int) -> str:
     return signed(gain / SCALE, 2)
 
 
+def net_starts(n: int) -> str:
+    """A swap's net change in team starts: ``+2``, ``0``, ``-1`` (no sign on zero)."""
+    return f"{n:+d}" if n else "0"
+
+
 def fills(filled: Sequence[tuple[date, str]]) -> str:
     """The days and slots an add starts in: "Sat C, Mon D"."""
     return ", ".join(f"{weekday(day)} {slot}" for day, slot in filled)
@@ -212,7 +217,12 @@ def install(env: Environment) -> None:
     env.filters.update(money=money, number=number, up=up, signed=signed, pctl=percentile, ago=ago)
     env.globals.update(url=url, rating_settings=rating_settings, DASH=DASH)
     env.filters.update(
-        day_name=day_name, days_span=days_span, week_plus=week_plus, fills=fills, gap_text=gap_text
+        day_name=day_name,
+        days_span=days_span,
+        week_plus=week_plus,
+        net_starts=net_starts,
+        fills=fills,
+        gap_text=gap_text,
     )
 
 

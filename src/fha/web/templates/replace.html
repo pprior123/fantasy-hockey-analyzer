@@ -28,7 +28,7 @@
 {% if not h.known %}<p class="muted week-note">That week's dates aren't known yet, so Week + can't be worked out.</p>
 {% elif not h.days %}<p class="muted week-note">No days left this week, so Week + can't be worked out.</p>
 {% elif week_plan.missing %}<p class="warn week-note">The NHL schedule for {% for d in week_plan.missing %}{{ d|day_name }}{{ ', ' if not loop.last else '' }}{% endfor %} is unavailable, so Week + can't be worked out (never from part of the week). The app tries again in a few minutes.</p>
-{% else %}<p class="muted week-note">Week + over {{ h.days|days_span }}: TTLTST × the starts each would get in your best daily lineup, minus what dropping {{ drop.name }} loses.</p>
+{% else %}<p class="muted week-note">Week + over {{ h.days|days_span }}: TTLTST × the starts each would get in your best daily lineup, minus what dropping {{ drop.name }} loses. Net starts is your team's starts that week with the swap minus without it, in your best daily lineups.</p>
 {% for s in week_plan.stale %}<p class="muted">Schedule for {{ s.date|day_name }} from {{ s.age|ago }}.</p>{% endfor %}
 {% endif %}
 {% endif %}
@@ -38,7 +38,7 @@
 
 <div class="table-wrap">
 <table class="data replace">
-  <thead><tr><th class="first">Free agent</th><th>Pos</th><th class="num">TTLTST</th><th class="num">ΔTTLTST</th>{% if week %}<th class="num">Week +</th><th class="num">Starts</th>{% endif %}
+  <thead><tr><th class="first">Free agent</th><th>Pos</th><th class="num">TTLTST</th><th class="num">ΔTTLTST</th>{% if week %}<th class="num">Week +</th><th class="num">Net starts</th>{% endif %}
     {% if mode == 'money' %}<th class="num">AAV</th><th class="num">Room after</th>{% else %}{% for cat in categories %}<th class="num">Δ{{ cat.value }}</th>{% endfor %}{% endif %}</tr></thead>
   <tbody>
   {% for row in rows %}
@@ -50,7 +50,7 @@
     <td class="num {{ 'good' if row.delta_ttltst and row.delta_ttltst > 0 else '' }}">{{ row.delta_ttltst|signed(3) }}</td>
     {% if week %}{% set g = gains.get(fa.player_id) %}
     <td class="num {{ 'good' if g and g.gain > 0 else '' }}">{{ g.gain|week_plus if g else DASH }}</td>
-    <td class="num">{% if g %}{{ g.starts }} of {{ game_totals.get(fa.player_id, 0) }}{% else %}{{ DASH }}{% endif %}</td>
+    <td class="num {{ 'good' if g and g.net_starts > 0 else '' }}">{{ g.net_starts|net_starts if g else DASH }}</td>
     {% endif %}
     {% if mode == 'money' %}
     <td class="num">{{ fa.aav|money }}</td>

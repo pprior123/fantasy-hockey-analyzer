@@ -23,7 +23,6 @@ from fha.services.suggest import (
     Week,
     add_candidates,
     drop_options,
-    games,
     has_open_spot,
     horizon,
     plan_week,
@@ -245,10 +244,22 @@ def test_the_owners_example_ranks_the_filler_above_the_bench_maker() -> None:
     filler = result.rows[0]
     assert filler.drop is None  # 4 players, 5 non-IR slots: an open spot
     assert filler.gain == 2 * units(0.45)
-    assert (filler.starts, filler.games) == (2, 2)
+    assert (len(filler.filled), filler.net_starts) == (2, 2)  # an open spot: nobody loses one
     assert filler.filled == ((SAT, "D"), (SUN, "D"))
     # fc beats c1 (0.7 over 0.6) but benches him: worth less than filling the empty D.
     assert result.rows[1].gain == 2 * (units(0.7) - units(0.6))
+
+
+def test_worked_example_b_lists_a_positive_gain_with_a_negative_net() -> None:
+    """plans/net-starts.md §0 example B: x (0.5) plays Mon only, the drop c (0.1) all three
+    days. Week + is +0.20, but the team loses two starts (Tue and Wed, A alone)."""
+    mine = [row("a", "D", ttltst=0.6, slot="D"), row("c", "D", ttltst=0.1, slot="D")]
+    view = league(mine, [fa("x", "D", "NYR", 0.5)], slots=(RosterSlot("D", 2, True),))
+    result = rank(view, (SAT, SUN, date(2026, 11, 30)), playing({"BOS", "NYR"}, {"BOS"}, {"BOS"}))
+    [s] = result.rows
+    assert s.drop == view.by_id["c"]
+    assert s.gain == units(0.5) - 3 * units(0.1) > 0
+    assert (s.filled, s.net_starts) == (((SAT, "D"),), -2)
 
 
 def test_gaps_list_each_days_empty_starting_slots() -> None:
@@ -381,12 +392,15 @@ def test_replace_gains_price_every_listed_free_agent_for_the_drop() -> None:
     assert gains["fd"].gain == 2 * (units(0.5) - units(0.2))
     assert gains["out"].gain == gains["idle"].gain == -2 * units(0.2)
     assert gains["out"].starts == 0
+    assert gains["out"].net_starts == -2  # d1's two starts go, and nobody takes them
+    assert gains["fd"].net_starts == 0
 
 
 def oracle_rank(
     view: LeagueView, playing_by_day: Sequence[frozenset[str]]
-) -> list[tuple[str, str | None, int, int]]:
-    """Every (add, drop) re-solved directly, with the same rules, for the top 10."""
+) -> list[tuple[str, str | None, int, int, int]]:
+    """Every (add, drop) re-solved directly, with the same rules, for the top 10: the add's
+    own starts and the team's net starts too."""
     mine = view.my_team
     assert mine is not None
     slots = starting_slots(view.snapshot)
@@ -414,7 +428,9 @@ def oracle_rank(
                 out.append(p)
         return out
 
-    base = sum(best_lineup(day(i, None), slots).value for i in range(len(playing_by_day)))
+    now = [best_lineup(day(i, None), slots) for i in range(len(playing_by_day))]
+    base = sum(lineup.value for lineup in now)
+    base_starts = sum(len(lineup.assignment) for lineup in now)
     drops: list[PlayerRow | None] = [
         *([None] if has_open_spot(view) else []),
         *drop_options(roster),
@@ -433,12 +449,13 @@ def oracle_rank(
             ok = fits(f.aav, room) if d is None else swap_ok(room, drop_cap_hit(mine, d), f.aav)
             if ok is False:  # a cap misfit is never suggested
                 continue
-            total, starts = 0, 0
+            total, starts, team_starts = 0, 0, 0
             for i in range(len(playing_by_day)):
                 players = day(i, d.player_id if d else None) + ([p] if i in plays else [])
                 lineup = best_lineup(players, slots)
                 total += lineup.value
                 starts += f.player_id in lineup.assignment
+                team_starts += len(lineup.assignment)
             dv = (d.ttltst or 0.0) if d else 0.0
             options.append(
                 (
@@ -446,11 +463,12 @@ def oracle_rank(
                     d,
                     total - base,
                     starts,
+                    team_starts - base_starts,
                 )
             )
         if not options:
             continue
-        _, d, gain, starts = min(options, key=lambda o: o[0])
+        _, d, gain, starts, net = min(options, key=lambda o: o[0])
         if gain >= MIN_GAIN:
             rows.append(
                 (
@@ -461,10 +479,11 @@ def oracle_rank(
                     d,
                     gain,
                     starts,
+                    net,
                 )
             )
     rows.sort(key=lambda r: r[:4])
-    return [(r[3], r[4].player_id if r[4] else None, r[5], r[6]) for r in rows[:10]]
+    return [(r[3], r[4].player_id if r[4] else None, r[5], r[6], r[7]) for r in rows[:10]]
 
 
 def test_the_top_ten_equals_an_exhaustive_direct_re_solve_on_the_demo_league() -> None:
@@ -473,10 +492,11 @@ def test_the_top_ten_equals_an_exhaustive_direct_re_solve_on_the_demo_league() -
     result = rank(TEMPLATE, (SAT, SUN, date(2026, 11, 30)), days)
     assert len(result.rows) == 10
     got = [
-        (s.add.player_id, s.drop.player_id if s.drop else None, s.gain, s.starts)
+        (s.add.player_id, s.drop.player_id if s.drop else None, s.gain, len(s.filled), s.net_starts)
         for s in result.rows
     ]
     assert got == oracle_rank(TEMPLATE, days)
+    assert any(s.net_starts != len(s.filled) for s in result.rows)  # the net isn't his starts
 
 
 # The week plan (slates through the cache)
@@ -566,11 +586,6 @@ def test_dates_and_playing_teams_must_line_up() -> None:
         rank(league([]), (SAT, SUN), playing({"BOS"}))
 
 
-def test_games_counts_the_teams_games_over_the_horizon() -> None:
-    assert games(fa("f", team="Bos"), playing({"BOS"}, {"NYR"}, {"BOS"})) == 2
-    assert games(fa("f", team=""), playing({"BOS"})) == 0
-
-
 def test_add_candidates_are_startable_skaters_with_a_game_at_any_position() -> None:
     fas = [
         fa("c", "C"),
@@ -653,14 +668,13 @@ def test_the_worked_example_holds_the_started_players_slot_and_prices_the_late_a
     result = rank(view, (TODAY,), playing({"NYR"}), today=WORKED_TODAY)
     assert [(s.add.player_id, s.drop) for s in result.rows] == [("x", None)]
     x = result.rows[0]
-    assert (x.gain, x.starts, x.games, x.filled) == (units(0.60), 1, 1, ((TODAY, "C"),))
+    assert (x.gain, x.net_starts, x.filled) == (units(0.60), 1, ((TODAY, "C"),))
     # a's C slot is held, so no C slot is shown open; d takes the one left.
     assert result.gaps == (Gap(TODAY, (("LW", 2), ("RW", 2), ("D", 4))),)
 
 
 def test_an_add_whose_game_has_started_gets_no_today() -> None:
     view = worked_example()
-    assert games(view.by_id["y"], playing({"NYR"}), today=WORKED_TODAY) == 0
     assert [r.player_id for r in add_candidates(view, playing({"NYR"}), today=WORKED_TODAY)] == [
         "x"
     ]
@@ -672,29 +686,33 @@ def test_a_started_drop_removes_today_from_the_adds_days() -> None:
     days = playing({"NYR"}, {"NYR"})  # today and tomorrow
     gains = replace_gains(view, b, [x], days, today=WORKED_TODAY)
     # Tomorrow only (BOS has no game then, so dropping b costs nothing).
-    assert gains["x"] == SwapGain(units(0.60), 1, ((1, "C"),))
-    assert games(x, days, today=WORKED_TODAY, drop=b) == 1
-    assert games(x, days, today=WORKED_TODAY, drop=d) == 2
-    assert games(x, days, today=WORKED_TODAY) == 2
+    assert gains["x"] == SwapGain(units(0.60), 1, ((1, "C"),), 1)
+    # A drop who hasn't started: x plays both days, in d's starts, so the team gains none.
+    with_d = replace_gains(view, d, [x], days, today=WORKED_TODAY)["x"]
+    assert (with_d.filled, with_d.net_starts) == (((0, "C"), (1, "C")), 0)
     # Today only: the started drop leaves him no game to play for you, so he isn't listed.
     only_today = playing({"NYR"})
     assert add_candidates(view, only_today, today=WORKED_TODAY, drop=b) == []
     assert add_candidates(view, only_today, today=WORKED_TODAY, drop=d) == [x]
-    assert replace_gains(view, b, [x], only_today, today=WORKED_TODAY)["x"] == SwapGain(0, 0, ())
+    assert replace_gains(view, b, [x], only_today, today=WORKED_TODAY)["x"] == SwapGain(0, 0, (), 0)
 
 
-def test_suggest_shows_the_started_drops_games_as_starts_m() -> None:
-    """With the started drop the only option, an add with games today and tomorrow reads
-    "1 of 1", not "1 of 2"."""
-    slots = (RosterSlot("C", 1, True), RosterSlot("LW", 1, True))
-    mine = [row("a", "C", "NYR", 0.5, slot="C"), row("b", "LW", "BOS", 0.1, slot="LW")]
+def test_a_started_drop_counts_no_start_today_in_the_net() -> None:
+    """b started on the bench (out today), so today has an empty LW slot x could fill. With b
+    as the drop, today doesn't count: x fills tomorrow only, and the net is one start, not
+    two. b beats e as the drop, since dropping e costs e's starts."""
+    slots = (RosterSlot("C", 1, True), RosterSlot("LW", 2, True))
+    mine = [
+        row("a", "C", "NYR", 0.5, slot="C"),
+        row("b", "LW", "BOS", 0.1, slot="BN"),  # BOS has started today
+        row("e", "LW", "NYR", 0.45, slot="LW"),
+    ]
     view = league(mine, [fa("x", "LW", "NYR", 0.6)], slots=slots)
     result = rank(view, (TODAY, SAT), playing({"NYR"}, {"NYR"}), today=WORKED_TODAY)
     [s] = result.rows
     assert s.drop == view.by_id["b"]
-    assert (s.gain, s.starts, s.games, s.filled) == (units(0.6), 1, 1, ((SAT, "LW"),))
-    # b holds today's LW slot; tomorrow BOS has no game, so LW is open.
-    assert result.gaps == (Gap(TODAY, ()), Gap(SAT, (("LW", 1),)))
+    assert (s.gain, s.net_starts, s.filled) == (units(0.6), 1, ((SAT, "LW"),))
+    assert result.gaps == (Gap(TODAY, (("LW", 1),)), Gap(SAT, (("LW", 1),)))
 
 
 def test_a_held_slot_never_goes_below_zero() -> None:
@@ -712,7 +730,7 @@ async def test_when_every_game_today_has_started_today_stays_with_nothing_in_it(
     assert plan.horizon.days == (TODAY, SAT, SUN)
     assert plan.ranking is not None
     [s] = plan.ranking.rows
-    assert (s.games, s.starts, s.gain) == (2, 2, 2 * units(0.5))
+    assert (len(s.filled), s.net_starts, s.gain) == (2, 2, 2 * units(0.5))
     assert [d for d, _ in s.filled] == [SAT, SUN]
     # c1 started in the C slot: today shows only the slots nobody holds.
     assert plan.ranking.gaps[0] == Gap(TODAY, (("LW", 1), ("D", 2)))
@@ -723,8 +741,21 @@ async def test_before_the_first_game_today_counts_in_full() -> None:
     plan = await plan_week(view, InMemoryRepository(), Source(), FakeClock(NOW), Week.THIS)
     assert plan.ranking is not None
     [s] = plan.ranking.rows
-    assert (s.games, s.starts) == (3, 3)
+    assert (len(s.filled), s.net_starts) == (3, 3)
     assert s.filled[0] == (TODAY, "D")
+
+
+@pytest.mark.parametrize(("now", "net"), [(FRI_7PM - 1, 3), (FRI_7PM, 2)], ids=["before", "at"])
+async def test_a_game_starting_now_has_started_and_leaves_the_net(now: float, net: int) -> None:
+    """AT-P1 #5 on a controlled slate: at its start time today's game has started, so the
+    add loses today, and with one empty D slot to fill the team's net drops by one."""
+    source = Source((Game("TBL", "BOS", FRI_7PM, 2),))
+    view = league([row("c1", "C", team="NYR", slot="C")], [fa("f", "D", team="TBL")])
+    plan = await plan_week(view, InMemoryRepository(), source, FakeClock(now), Week.THIS)
+    assert plan.ranking is not None
+    [s] = plan.ranking.rows
+    assert (len(s.filled), s.net_starts) == (net, net)
+    assert (s.filled[0][0] == TODAY) is (now < FRI_7PM)
 
 
 async def test_the_last_day_of_the_week_plans_that_one_day() -> None:
@@ -735,7 +766,9 @@ async def test_the_last_day_of_the_week_plans_that_one_day() -> None:
     plan = await plan_week(view, InMemoryRepository(), source, sunday, Week.THIS)
     assert plan.horizon.days == (SUN,)
     assert plan.ranking is not None
-    assert [(s.add.player_id, s.games) for s in plan.ranking.rows] == [("f", 1)]
+    assert [(s.add.player_id, len(s.filled), s.net_starts) for s in plan.ranking.rows] == [
+        ("f", 1, 1)
+    ]
 
 
 async def test_next_week_starting_today_splits_todays_slate() -> None:
@@ -755,6 +788,6 @@ async def test_next_week_starting_today_splits_todays_slate() -> None:
     assert plan.horizon.adds_left is None
     assert plan.ranking is not None
     [s] = plan.ranking.rows
-    assert (s.games, s.starts) == (6, 6)  # TBL-BOS has started today
+    assert (len(s.filled), s.net_starts) == (6, 6)  # TBL-BOS has started today
     assert [d for d, _ in s.filled] == list(week[1:])
     assert plan.ranking.gaps[0] == Gap(TODAY, (("LW", 1), ("D", 2)))  # c1 holds the C slot

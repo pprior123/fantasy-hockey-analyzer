@@ -291,18 +291,23 @@ planner boundary (TO-P2 F8).
      - a lost reply: all new, old, mixed or unknown cells (rebinds persisted only for all new);
      - a conflicting Admin confirm during the write is preserved, giving "ordering unverified";
      - exact-salary verification.
-5. **TO-4: the manual Tidy page and consent.**
-   - The route, template, preview and confirm.
-   - The digest with `kind`, rebinds and the identities.
-   - Consent storage and validity (§0.5), `binding_rev` in `bind_tab`, and the zero-edit "Keep in order".
-   - The Admin switch (off) and link.
-   - Every entry point checks `ARRANGE_ENABLED` (tests patch it True).
-   - Tests:
+5. **TO-4a and TO-4b: the manual Tidy page and consent.** Split in two by team-lead (2026-12-10) to fit one session
+   each: the services first, then the web.
+   - **TO-4a, services:** the arrange digest with `kind`, rebinds and the identities (spreadsheet hash, `sheet_id`,
+     tab title, team, `binding_rev`); `binding_rev` in `bind_tab`, inside its conditional update; consent storage and
+     validity (§0.5) and its withdrawal; the confirm service (digest check, the TO-3 pipeline, consent saved after
+     the verified write); the zero-edit "Keep in order" (re-read, re-plan to the same digest, consent saved, no
+     Google write). Every service entry point checks `ARRANGE_ENABLED` (tests patch it True). Tests:
      - a permute-only confirm writes;
      - a change between preview and confirm is refused;
      - a recreated tab, another spreadsheet, or an unbind and rebind voids consent, including an old zero-edit
        confirm;
      - with `ARRANGE_ENABLED` False, every entry point refuses.
+   - **TO-4b, web:** the `/admin/sheet/tidy` routes, template, preview (a forced Yahoo fetch, no automatic check
+     dispatched) and confirm; the Admin switch (off) and link; the Update preview's "an ordering write isn't
+     confirmed yet" with its confirm disabled (§5, TO-3b). Tests: the page flows through the services, the switch
+     only withdraws, every route refuses while `ARRANGE_ENABLED` is False, and no cell outside the parsed ranges is
+     rendered.
 6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
    attempts, the flag), the log and banner.
    - Tests:

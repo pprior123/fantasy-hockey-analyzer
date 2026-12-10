@@ -52,7 +52,10 @@ def auto_how(result: MatchResult) -> str:
 
 
 def candidates(players: Iterable[Player]) -> list[Candidate]:
-    return [Candidate(p.player_id, p.name, p.nhl_team or None, p.display_position) for p in players]
+    return [
+        Candidate(p.player_id, p.name, p.nhl_team or None, p.display_position, p.eligible_positions)
+        for p in players
+    ]
 
 
 @dataclass(frozen=True)

@@ -86,12 +86,17 @@ class Status(StrEnum):
 
 @dataclass(frozen=True)
 class Candidate:
-    """A player a row may be (from Yahoo): its ID, name, NHL team and position, as given."""
+    """A player a row may be (from Yahoo): its ID, name, NHL team and position, as given.
+
+    ``eligible`` is Yahoo's eligible positions ("C", "LW", "Util"); only the match
+    suggestions read it (``match_suggest``), the cascade uses ``position``.
+    """
 
     player_id: str
     name: str
     team: str | None = None
     position: str | None = None
+    eligible: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -226,11 +231,11 @@ def match(
                 if weak(step, same[0]):
                     return _review(same[0], names, candidates, scope, by_alias)
                 return MatchResult(Status.MATCHED, same[0], step, by_alias, by_position=True)
-            tie = tuple(Scored(p, _score(names, p, scope)) for p in hits)
+            tie = tuple(Scored(p, name_score(names, p, scope)) for p in hits)
             return MatchResult(Status.AMBIGUOUS, by_alias=by_alias, candidates=tie)
 
     scored = sorted(
-        (Scored(p, _score(names, p, scope)) for p in candidates),
+        (Scored(p, name_score(names, p, scope)) for p in candidates),
         key=lambda s: (-s.score, _other_group(s.candidate, group), *_order(s.candidate)),
     )[:TOP]
     bar = ROSTER_FUZZY if scope is Scope.ROSTER else POOL_FUZZY
@@ -247,7 +252,7 @@ def _review(
 ) -> MatchResult:
     """The player the cascade picked, offered for the owner's review (first, at 100)."""
     others = sorted(
-        (Scored(p, _score(names, p, scope)) for p in candidates if p != chosen),
+        (Scored(p, name_score(names, p, scope)) for p in candidates if p != chosen),
         key=lambda s: (-s.score, *_order(s.candidate)),
     )
     return MatchResult(
@@ -264,7 +269,7 @@ def _other_group(p: Candidate, group: PositionGroup | None) -> bool:
     return group is None or position_group(p.position) is not group
 
 
-def _score(names: Iterable[str], p: Candidate, scope: Scope) -> float:
+def name_score(names: Iterable[str], p: Candidate, scope: Scope) -> float:
     """The best token_sort_ratio between any key of the row and of the candidate.
 
     In roster scope, a one-name row ("Oetterger") is also scored against the

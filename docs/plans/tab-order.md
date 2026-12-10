@@ -419,5 +419,8 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does
   (`routes/sheet_update.py:89`), so it doesn't dispatch a competing automatic check (TO-P4).
 - **TO-5:** the automatic arrange uses the fresh Yahoo roster the check already read; no second roster fetch.
+- **TO-1 (done, `d88a394`):** `SheetRow.salary_exact` is left out of equality (`compare=False`), so a fresh row
+  still equals its stored round trip. TO-2 and TO-3b read the field directly; never rely on `==` between rows to
+  compare exact salaries.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,
   `services/sheet_update.py:258`) reads as `sync`.

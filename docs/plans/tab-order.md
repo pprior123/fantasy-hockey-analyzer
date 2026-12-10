@@ -666,6 +666,11 @@ accepted.
   exact=False)`; only the arrange's `send` sets `exact=True`, so a salary off by cents is `unknown`/`lost_answer`/
   `applied="maybe"` for an arrange and unchanged for a roster sync. `_arranged_wrong` keeps its own exact check and
   wording. The property asserts each named row's position and team cells (F8).
+- **TO-F4 (done, `e650c80`), accepted by team-lead:** `_still_claimed(repo, gen0, owner, clock)` reads the clock
+  after the generation document arrives (the attempt blocker keeps its own sample). `_update_bindings` starts with no
+  legacy rows; `apply` raises a private `_UnmigratedError` on a document without `rows`, and the helper then reads the
+  legacy rows and runs `update_document` once more (its own retry budget, so at worst 2 × `TRIES`). A retry that sees
+  `rows` uses them. A migrated document never reads the legacy one.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

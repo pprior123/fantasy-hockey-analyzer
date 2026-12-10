@@ -276,20 +276,20 @@ planner boundary (TO-P2 F8).
        saves an unrelated match; the competing entry survives;
      - a conflict re-applies on the fresh entries; repeated conflicts end in an error, with nothing written.
    - Update the storage module's "one writer at a time" docstring, and add a dated DECISIONS entry.
-4. **TO-3b: the write plumbing, with arranging disabled (TO-P3 F7).**
-   - The attempt `kind` and the cross-kind refusals (§0.6).
-   - The value-only `_landed` variant.
-   - The non-persisting matching pass for read-backs.
-   - The read-back with in-memory rebinds and exact salaries.
-   - The rebinds compare-and-set, on TO-3a's conditional update.
-   - `prepare_arrange` (§0.3).
-
-   There's no route or consent yet, and `ARRANGE_ENABLED` stays False. Tests:
-   - a manual sync is refused while an arrange attempt is unresolved, and still warned for a sync attempt;
-   - a lost reply: all new, old, mixed or unknown cells (rebinds persisted only for all new);
-   - a conflicting Admin confirm during the write is preserved, giving "ordering unverified";
-   - exact-salary verification;
-   - a matched player with no Yahoo name refuses.
+4. **TO-3b and TO-3c: the write plumbing, with arranging disabled (TO-P3 F7).** Split in two by team-lead
+   (2026-12-10) to fit one session each. There's no route or consent yet, and `ARRANGE_ENABLED` stays False.
+   - **TO-3b:** `ARRANGE_ENABLED`; `prepare_arrange` (§0.3); the attempt `kind` and the cross-kind refusals (§0.6);
+     the value-only `_landed` variant. Tests:
+     - `prepare_arrange` passes exactly the sync result's rows, roster and `salary_exact` to the planner;
+     - a matched player with no Yahoo name refuses;
+     - a manual sync is refused while an arrange attempt is unresolved, and still warned for a sync attempt; an old
+       record without `kind` reads as sync;
+     - the value-only `_landed`: all new, old, mixed and unknown cells, with no binding written.
+   - **TO-3c:** the non-persisting matching pass for read-backs; the read-back with in-memory rebinds and exact
+     salaries; the rebinds compare-and-set, on TO-3a's conditional update; the lost-answer flow. Tests:
+     - a lost reply: all new, old, mixed or unknown cells (rebinds persisted only for all new);
+     - a conflicting Admin confirm during the write is preserved, giving "ordering unverified";
+     - exact-salary verification.
 5. **TO-4: the manual Tidy page and consent.**
    - The route, template, preview and confirm.
    - The digest with `kind`, rebinds and the identities.

@@ -28,7 +28,7 @@ from fha.sources.yahoo.models import LeagueSnapshot
 from fha.storage.memory import InMemoryRepository
 from fha.web import context
 from fha.web.context import Services
-from fha.web.format import day_name, days_span, fills, gap_text, week_plus
+from fha.web.format import day_name, days_span, fills, gap_text, net_starts, week_plus
 from tests.unit.web.helpers import SETTINGS, FakeClock, logged_in, make_app
 from tests.unit.web.test_demo_screens import ENV
 from tests.unit.web.test_tonight import GAMES
@@ -112,6 +112,13 @@ def test_this_week_lists_the_horizon_adds_left_gaps_and_ten_adds() -> None:
     gains = [float(re.search(r'class="num good">\+([\d.]+)<', r)[1]) for r in rows]  # type: ignore[index]
     assert gains == sorted(gains, reverse=True)
     assert all(g >= 0.01 for g in gains)
+    assert '<th class="num">Week +</th><th class="num">Net starts</th><th>Fills</th>' in page
+    assert_net_starts_cells(page, "suggest", 6)
+    assert (
+        "Net starts is your team's starts that week with the swap minus without it, in your"
+        " best daily lineups. Fills lists the add's own starts." in words
+    )
+    assert "less the drop's" not in words
     assert sorted(source.calls) == [TODAY, SAT, SUN]
 
 
@@ -258,22 +265,52 @@ def test_replace_without_a_week_is_unchanged_and_reads_no_schedule() -> None:
     assert source.calls == []
 
 
-def test_replace_with_a_week_adds_week_plus_and_starts_and_sorts_by_them() -> None:
+def assert_net_starts_cells(page: str, kind: str, column: int) -> None:
+    """Each row's Net starts cell reads +N, 0 or -N, and is marked good only above 0."""
+    for r in body_rows(page, kind):
+        attrs, cell = re.findall(r"<td([^>]*)>(.*?)</td>", r, re.S)[column]
+        assert re.fullmatch(r"0|[+-][1-9]\d*", cell), cell
+        assert ("good" in attrs) is (int(cell) > 0)
+
+
+def test_replace_with_a_week_adds_week_plus_and_net_starts_and_sorts_by_them() -> None:
     c, source = setup()
     drop = my_skater()
     page = c.get(f"/rosters/replace?drop={drop}&week=this").text
-    assert '<th class="num">Week +</th><th class="num">Starts</th>' in page
+    assert '<th class="num">Week +</th><th class="num">Net starts</th>' in page
+    assert (
+        "Net starts is your team's starts that week with the swap minus without it, in your"
+        " best daily lineups." in text(page)
+    )
     rows = body_rows(page, "replace")
     cells = [re.findall(r"<td[^>]*>(.*?)</td>", r, re.S) for r in rows]
-    gains = [float(c[4]) for c in cells]  # Name, Pos, TTLTST, ΔTTLTST, Week +, Starts
+    gains = [float(c[4]) for c in cells]  # Name, Pos, TTLTST, ΔTTLTST, Week +, Net starts
     assert gains == sorted(gains, reverse=True)
     assert len(set(gains)) > 1
-    assert all(re.fullmatch(r"\d of [0-3]", c[5]) for c in cells)
+    assert_net_starts_cells(page, "replace", 5)
     assert sorted(set(source.calls)) == [TODAY, SAT, SUN]
     header = table(page, "replace").split("</thead>", 1)[0]
     assert len(re.findall(r"<th\b", header)) == 4 + 2 + 2  # with AAV and Room after
     plain = c.get(f"/rosters/replace?drop={drop}").text
     assert names_of(page) != names_of(plain)  # Week + reorders, and lists other positions
+
+
+class SaturdayHalf(DaySource):
+    """The full slate, except that only the first half of its games play on Saturday."""
+
+    async def games_on(self, day: date) -> tuple[Game, ...]:
+        self.calls.append(day)
+        return self.games[: len(self.games) // 2] if day == SAT else self.games
+
+
+def test_net_starts_reads_plus_zero_and_minus_and_marks_only_gains_good() -> None:
+    """With half the teams resting on Saturday, dropping the demo's 9017 (NSH) nets
+    some adds a start and costs others one or two."""
+    c, _ = setup(source=SaturdayHalf())
+    page = c.get("/rosters/replace?drop=9017&week=this").text
+    cells = {re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)[5] for r in body_rows(page, "replace")}
+    assert {"+1", "0", "-1", "-2"} <= cells
+    assert_net_starts_cells(page, "replace", 5)
 
 
 def drop_positions(html: str) -> set[str]:
@@ -354,7 +391,7 @@ def test_an_unpriceable_week_on_replace_shows_dashes_and_the_default_sort(case: 
     assert rows
     for r in rows:
         cells = re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)
-        assert (cells[4], cells[5]) == ("—", "—")  # Week + and Starts
+        assert (cells[4], cells[5]) == ("—", "—")  # Week + and Net starts
     assert names_of(page) == names_of(plain)
 
 
@@ -446,6 +483,7 @@ def test_the_suggester_formats() -> None:
     assert days_span([]) == ""
     assert week_plus(1_234_567) == "+1.23"
     assert week_plus(-50_000) == "-0.05"
+    assert [net_starts(n) for n in (-1, 0, 2)] == ["-1", "0", "+2"]
     assert fills(((SAT, "C"), (date(2026, 11, 30), "D"))) == "Sat C, Mon D"
     assert gap_text((("C", 1), ("D", 2))) == "C 1 · D 2"
     assert gap_text(()) == "none"
@@ -500,14 +538,16 @@ def my_demo_skater(started: bool) -> str:
     )
 
 
-def starts_m(page: str) -> dict[str, int]:
-    """Replace's free agent -> the M of his "Starts N of M"."""
-    out = {}
+def listed(page: str) -> set[str]:
+    """Replace's free agents. A game off an add's schedule doesn't always cost the team a
+    start, so these tests check who is listed; the numbers are service tests
+    (tests/unit/services/test_suggest.py)."""
+    out = set()
     for r in body_rows(page, "replace"):
         cells = re.findall(r"<td[^>]*>(.*?)</td>", r, re.S)
         if len(cells) == 1:  # "No free agent can play that week."
             continue
-        out[cells[0].split("<", 1)[0].strip()] = int(cells[5].split(" of ")[1])
+        out.add(cells[0].split("<", 1)[0].strip())
     return out
 
 
@@ -517,25 +557,22 @@ def test_the_demo_at_a_scheduled_start_leaves_that_game_out_and_counts_later_one
     """AT-P1 #5: a game whose start time equals now has started; a later one still counts."""
     drop = my_demo_skater(started=False)
     with demo_at(monkeypatch, TUE_SECOND - 1) as (c, clock):
-        before = starts_m(c.get(f"/rosters/replace?drop={drop}&week=this").text)
+        before = listed(c.get(f"/rosters/replace?drop={drop}&week=this").text)
         clock.t = TUE_SECOND
         page = c.get(f"/rosters/replace?drop={drop}&week=this").text
-        at = starts_m(page)
+        at = listed(page)
         words = text(c.get("/rosters/suggest").text)
     assert (
         "This week: Tue Nov 24 to Sun Nov 29 (today counts only games that haven't started)"
         in words
     )
     assert "Week + over Tue Nov 24 to Sun Nov 29" in text(page)
-    by_team = {name: team_of(name) for name in at}
-    second = [n for n, t in by_team.items() if t in {"NYR", "TOR"}]
-    later = [n for n, t in by_team.items() if t in {"EDM", "LAK"}]
-    assert second
+    # The second game's adds still have later games, so they stay listed; nobody whose
+    # game today is still to come drops out at the boundary.
+    assert {n for n in at if team_of(n) in {"NYR", "TOR"}}
+    later = {n for n in before if team_of(n) in {"EDM", "LAK"}}
     assert later
-    for name in second:
-        assert at[name] == before[name] - 1
-    for name in later:
-        assert at[name] == before[name]
+    assert later <= at
 
 
 def test_suggest_and_replace_agree_on_the_same_pair(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -552,23 +589,20 @@ def test_suggest_and_replace_agree_on_the_same_pair(monkeypatch: pytest.MonkeyPa
             for other in body_rows(c.get(unescape(link[1])).text, "replace"):
                 theirs = re.findall(r"<td[^>]*>(.*?)</td>", other, re.S)
                 if theirs[0].split("<", 1)[0].strip() == add:
-                    assert (theirs[4], theirs[5]) == (cells[5], cells[6])  # Week +, Starts
+                    assert (theirs[4], theirs[5]) == (cells[5], cells[6])  # Week +, Net starts
                     compared += 1
         assert compared == len(rows)
 
 
-def test_a_started_drop_leaves_today_out_of_every_adds_starts(
+def test_a_started_drop_lists_no_add_that_only_today_could_bring(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     with demo_at(monkeypatch, TUE_SECOND) as (c, _):
-        late = starts_m(c.get(f"/rosters/replace?drop={my_demo_skater(False)}&week=this").text)
-        started = starts_m(c.get(f"/rosters/replace?drop={my_demo_skater(True)}&week=this").text)
-    plays_today = [n for n in late if team_of(n) in {"EDM", "LAK"}]
+        late = listed(c.get(f"/rosters/replace?drop={my_demo_skater(False)}&week=this").text)
+        started = listed(c.get(f"/rosters/replace?drop={my_demo_skater(True)}&week=this").text)
+    plays_today = {n for n in late if team_of(n) in {"EDM", "LAK"}}
     assert plays_today
-    for name in plays_today:
-        assert started[name] == late[name] - 1
-    for name in set(late) - set(plays_today):
-        assert started[name] == late[name]
+    assert late - plays_today <= started <= late
 
 
 def test_next_week_after_today_has_no_today_note() -> None:
@@ -596,10 +630,9 @@ def test_replace_omits_an_add_whose_only_game_a_started_drop_removes() -> None:
         )
 
     started_page = c.get(f"/rosters/replace?drop={skater_on({'BOS', 'NYR'})}&week=this").text
-    started = starts_m(started_page)
-    idle = starts_m(c.get(f"/rosters/replace?drop={skater_on({'EDM'})}&week=this").text)
+    started = listed(started_page)
+    idle = listed(c.get(f"/rosters/replace?drop={skater_on({'EDM'})}&week=this").text)
     late = {r.name for r in view.free_agents() if team_code(r.nhl_team) in {"NJD", "VGK"}}
-    assert late & set(idle)
-    assert all(idle[name] == 1 for name in late & set(idle))
-    assert not late & set(started)
+    assert late & idle
+    assert not late & started
     assert "No free agent can play that week." in text(started_page)  # nobody else plays

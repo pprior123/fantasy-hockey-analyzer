@@ -31,6 +31,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
 from fha.domain.engine import DEFAULT_TOP_N, DivisorMethod
+from fha.domain.matcher import Aliases
 from fha.domain.names import normalize_name
 from fha.services.aliases import add_alias, load_aliases
 from fha.services.free_agents import (
@@ -54,6 +55,15 @@ from fha.services.league_sheet import (
     load_tab_bindings,
     read_league_sheet,
     suggest_bindings,
+)
+from fha.services.match_review import (
+    TabReview,
+    hidden_note,
+    listed_rows,
+    review_rows,
+    review_tab,
+    shared_key,
+    unknown_teams,
 )
 from fha.services.settings import SettingsError, load_rating_settings, save_rating_settings
 from fha.services.sheet_auto import enabled, log_entries, set_enabled
@@ -268,6 +278,10 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
         team_names=team_names,
         my_team_key=next((t.team_key for t in teams if t.is_mine), None),
         reports=[r for r in (data.reports if data else []) if r.team_key is not None],
+        tab_reviews=_tab_reviews(data, aliases) if data else {},
+        listed_rows=listed_rows,
+        hidden_note=hidden_note,
+        unknown_teams=unknown_teams,
         reviews=reviews[:REVIEW_LIMIT],
         reviews_total=len(reviews),
         dismissed=await dismissed(svc.repo),
@@ -285,6 +299,17 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
         auto_log=auto_log,
         auto_now=svc.clock.now(),
     )
+
+
+def _tab_reviews(data: PageData, aliases: Aliases) -> dict[str, TabReview]:
+    """Each bound tab's row review (suggestions, hint, chooser): Admin only (SPEC §6)."""
+    snapshot = data.view.snapshot
+    teams = {t.team_key: t for t in snapshot.teams}
+    return {
+        r.tab.name: review_tab(r, teams[r.team_key], snapshot, aliases)
+        for r in data.reports
+        if r.team_key in teams
+    }
 
 
 def _sheet_source(sheet: object | None) -> str:
@@ -439,6 +464,11 @@ async def sheet_confirm(
             raise InputError(f"tab {_short(tab)!r} isn't bound to a team yet")
         if key not in {m.key for m in report.rows}:
             raise InputError("that row isn't on the tab")
+        if key not in {m.key for m in review_rows(report)}:
+            raise InputError("that row isn't up for review")
+        shared = shared_key(report, key)
+        if shared is not None:
+            raise InputError(shared)
         team = data.view.team(report.team_key)
         if team is None or player_id not in team.player_ids:
             raise InputError("that player isn't on the tab's Yahoo roster")

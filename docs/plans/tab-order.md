@@ -450,6 +450,18 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
     confirmed yet" and disable the confirm.
   - The sync lost-answer check no longer persists automatic matches (it reads values only). The sync read-back
     after it still does, as today; TO-3c's non-persisting pass is for the arrange read-back only (§0.8).
+- **TO-3c (done, `40528a9`), accepted by team-lead:**
+  - "Ordering unverified" is `kind="written"`, `code="ordering_unverified"`: the cells are verified, so the attempt
+    is cleared, but the rebinds weren't saved. **TO-4a saves consent only on a full success, never on this code;
+    TO-5 logs "Ordered your tab" only on a full success.** Key on the code, not on `ok`.
+  - A read-back or storage failure after the write (a conflict after the retries included) is "unknown", as for
+    sync: the attempt stays open.
+  - The rebinds are all or none. A stale source entry for another player is left in place.
+  - The read-back re-plans from the plan-time bindings plus the rebinds, not current storage; a confirm during the
+    write is caught by the compare-and-set. PAYROLL must equal the pre-write value exactly.
+  - **For TO-4a:** `write_arrange` checks neither `ARRANGE_ENABLED` nor the digest; TO-4a's confirm service does,
+    in `before_write`. TO-4a also adds the consent re-check between the read-back and persisting the rebinds (§0.6:
+    "only while consent's identities still hold").
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

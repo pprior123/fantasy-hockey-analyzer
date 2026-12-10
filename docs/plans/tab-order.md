@@ -600,6 +600,21 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
   - The services take `spreadsheet_id` (TO-4b passes `LEAGUE_SHEET_ID`); only its hash is stored.
   - Untested branches (TO-F2b adds tests): the storage-error branches of the consent save and `keep_in_order`, and
     `keep_in_order`'s consent update losing a race.
+- **TO-F1 (done, `8c13f45`), accepted by team-lead:**
+  - The generation is `write_generation` in the `league_sheet` collection; `journaled_write` takes `gen0=` (required).
+    `write_update` reads `G0` before its re-read; `prepare_arrange` reads it before `read_league_sheet` and carries it
+    on `ArrangeUpdate.gen` (not in the Tidy digest).
+  - Codes, in `BLOCKED`: `write_in_progress`, `write_interrupted`, `generation_changed` (the last check answers
+    `generation_changed` for every failure, this write's own deadline included).
+  - F4 lives in `attempt_blocker`: `source="auto"` waits for any unresolved attempt, either kind, legacy included,
+    at the first and last checks alike (only `journaled_write` knows its own attempt ID).
+  - The attempt blocker runs before the claim, so the existing wording still answers the cases it already refused;
+    `write_in_progress` shows for a manual sync against a sync in flight (TO-S2 point 1) and after a failed release.
+  - `WriteResult.release_failed` is separate from `attempt_cleanup_failed`; the message appends `RELEASE_FAILED`;
+    the automatic banner and Admin log show it. The release runs whenever the claim was tried and not refused, a
+    claim that raised included (owner-conditional, so harmless if the claim never landed).
+  - For TO-R2: `_still_claimed`'s deadline clause isn't tested on its own; the asyncio in-flight test doesn't pin
+    its order (the `("sync", "sync", "write_in_progress")` case does).
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

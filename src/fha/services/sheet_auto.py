@@ -17,11 +17,13 @@ from fha.services.league_sheet import load_league_sheet, read_league_sheet
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as CONFIG
 from fha.services.sheet_update import (
+    BLOCKED,
     WRITE_ATTEMPTS,
     AttemptSource,
     SheetUpdate,
     WriteJournal,
     WriteResult,
+    has_unresolved_attempt,
     prepare_update,
     write_update,
 )
@@ -45,7 +47,7 @@ log = logging.getLogger(__name__)
 Outcome = Literal["written", "skipped", "failed", "unknown"]
 
 REASONS = {
-    "earlier_unknown": "an earlier write's outcome isn't known yet",
+    **BLOCKED,
     "expired_attempt": "an earlier write's outcome is unknown. Check the tab",
     "no_sheet": "no league sheet has been read yet",
     "problem_no_team": "your team isn't in the Yahoo data",
@@ -100,10 +102,6 @@ async def checked_generation(repo: Repository) -> float | None:
 
 async def mark_checked(repo: Repository, fetched_at: float) -> None:
     await repo.put(AUTO_STATE, "last", {"fetched_at": fetched_at})
-
-
-def has_unresolved_attempt(attempts: Mapping[str, Document], now: float) -> bool:
-    return any(attempt["deadline"] > now for attempt in attempts.values())
 
 
 async def _ordered_log(repo: Repository) -> list[tuple[str, Document]]:

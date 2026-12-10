@@ -703,6 +703,7 @@ async def test_cancelled_manual_write_keeps_its_attempt_only_after_post_begins(
                         "deadline": Clock().now() + 600,
                         "source": "manual",
                         "cells": 7,
+                        "kind": "sync",
                     }
                 ]
             finally:

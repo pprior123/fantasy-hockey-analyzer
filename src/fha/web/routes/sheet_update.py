@@ -31,11 +31,16 @@ from fha.services.league_sheet import load_league_sheet, read_league_sheet
 from fha.services.settings import SettingsError
 from fha.services.sheet_auto import (
     auto_update,
-    has_unresolved_attempt,
     mark_checked,
     record_manual_attempt_outcome,
 )
-from fha.services.sheet_update import WRITE_ATTEMPTS, WriteJournal, prepare_update, write_update
+from fha.services.sheet_update import (
+    WRITE_ATTEMPTS,
+    WriteJournal,
+    has_unresolved_attempt,
+    prepare_update,
+    write_update,
+)
 from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet
 from fha.storage.repository import RepositoryError
 from fha.web.app import render, services

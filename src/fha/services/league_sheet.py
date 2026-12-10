@@ -25,6 +25,7 @@ from typing import Any
 
 from fha.domain.matcher import Aliases, MatchResult, Query, Scope, Scored, Status, match
 from fha.domain.names import canonical_team
+from fha.domain.sheet_arrange import Binding
 from fha.services.clock import Clock
 from fha.services.documents import update_document
 from fha.services.free_agents import auto_how, candidates, row_key
@@ -416,6 +417,12 @@ async def load_row_bindings(repo: Repository, tab: str) -> dict[str, str]:
     """The stored player ID for each bound row key on this tab."""
     rows = (await _entries(repo, ROW_BINDINGS)).get(tab, {})
     return {key: entry["player_id"] for key, entry in rows.items()}
+
+
+async def load_row_binding_entries(repo: Repository, tab: str) -> dict[str, Binding]:
+    """The stored binding (player ID and how it was bound) for each row key on this tab."""
+    rows = (await _entries(repo, ROW_BINDINGS)).get(tab, {})
+    return {key: Binding(entry["player_id"], entry.get("how")) for key, entry in rows.items()}
 
 
 # ---------------------------------------------------------------- salaries for the app

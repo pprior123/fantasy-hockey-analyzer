@@ -20,10 +20,11 @@ import logging
 import secrets
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Literal
+from typing import Any, Literal, cast
 
 from fha.domain.matcher import Status
 from fha.domain.sheet_update import (
+    CellEdit,
     GuardError,
     Member,
     RowStatus,
@@ -47,7 +48,7 @@ from fha.services.league_sheet import (
     tab_reports,
 )
 from fha.sources.league_sheet.grid import parse_a1
-from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet, ParsedTab
+from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet, ParsedTab, SheetRow
 from fha.sources.league_sheet.source import LeagueSheetSource
 from fha.sources.league_sheet.writer import (
     BeforePost,
@@ -82,6 +83,7 @@ class SheetUpdate:
     ticked: tuple[int, ...] = ()
     digest: str = ""
     problem_code: str | None = None
+    members: tuple[Member, ...] = ()  # the roster the plan was made with
 
 
 async def prepare_update(
@@ -143,10 +145,11 @@ def build_update(
     review_rows = {r.row for r in reviews}
     ticks = tuple(sorted(t for t in set(ticked) if t in review_rows))
     active, ir = _slots(snapshot)
+    members = tuple(_member(e.player, e.in_ir_slot, free_agent_aav) for e in mine.roster)
     plan = plan_update(
         rows,
         layout,
-        tuple(_member(e.player, e.in_ir_slot, free_agent_aav) for e in mine.roster),
+        members,
         payroll=tab.payroll,
         tab_cap=tab.cap,
         cap=sheet.cap,
@@ -155,7 +158,15 @@ def build_update(
         ticked=ticks,
     )
     return SheetUpdate(
-        tab, None, plan, rows, layout, reviews, ticks, digest(tab, rows, plan, ticks)
+        tab,
+        None,
+        plan,
+        rows,
+        layout,
+        reviews,
+        ticks,
+        digest(tab, rows, plan, ticks),
+        members=members,
     )
 
 
@@ -201,7 +212,10 @@ def _row(match: RowMatch) -> TabRow:
         if match.player_id is not None
         else ("review" if status in (Status.REVIEW, Status.AMBIGUOUS) else "unmatched")
     )
-    r = match.row
+    return _tab_row(match.row, kind, match.player_id)
+
+
+def _tab_row(r: SheetRow, kind: RowStatus, player_id: str | None) -> TabRow:
     return TabRow(
         row=r.row,
         name=r.name,
@@ -210,7 +224,7 @@ def _row(match: RowMatch) -> TabRow:
         salary=r.salary,
         counted=r.counted,
         status=kind,
-        player_id=match.player_id,
+        player_id=player_id,
         has_formula=r.has_formula,
         negative_salary=r.negative_salary,
     )
@@ -242,21 +256,74 @@ def _slots(snapshot: LeagueSnapshot) -> tuple[int, int]:
 WriteKind = Literal["written", "up_to_date", "refused", "unreadable", "rejected", "unknown"]
 BeforeWrite = Callable[[SheetUpdate, Mapping[str, str]], Awaitable[str | None]]
 AttemptSource = Literal["auto", "manual"]
+AttemptKind = Literal["sync", "arrange"]
 WRITE_ATTEMPTS = "sheet_write_attempts"
 ATTEMPT_SECONDS = 600
+# Why an unresolved attempt blocks a write (plan tab-order §0.6), by code.
+BLOCKED = {
+    "earlier_unknown": "an earlier write's outcome isn't known yet",
+    "arrange_unconfirmed": "an ordering write isn't confirmed yet",
+}
+
+
+def attempt_kind(attempt: Mapping[str, Any]) -> AttemptKind:
+    """The attempt's kind; a record from before kinds existed is a roster sync."""
+    return cast(AttemptKind, attempt.get("kind", "sync"))
+
+
+def has_unresolved_attempt(
+    attempts: Mapping[str, Mapping[str, Any]],
+    now: float,
+    *,
+    kind: AttemptKind | None = None,
+    exclude: str | None = None,
+) -> bool:
+    """Any attempt (of ``kind``, if given; other than ``exclude``) still before its deadline."""
+    return any(
+        attempt["deadline"] > now and (kind is None or attempt_kind(attempt) == kind)
+        for attempt_id, attempt in attempts.items()
+        if attempt_id != exclude
+    )
+
+
+def attempt_blocker(
+    kind: AttemptKind,
+    attempts: Mapping[str, Mapping[str, Any]],
+    now: float,
+    *,
+    exclude: str | None = None,
+) -> str | None:
+    """The code refusing a write of ``kind``, or None. An ordering write waits for
+    every unresolved attempt; a roster sync waits only for an ordering one (an
+    unresolved sync attempt is the preview's warning, as before)."""
+    if kind == "arrange":
+        blocked = has_unresolved_attempt(attempts, now, exclude=exclude)
+        return "earlier_unknown" if blocked else None
+    blocked = has_unresolved_attempt(attempts, now, kind="arrange", exclude=exclude)
+    return "arrange_unconfirmed" if blocked else None
 
 
 @dataclass(frozen=True)
 class WriteJournal:
     repo: Repository
     source: AttemptSource
+    kind: AttemptKind = "sync"
 
     async def record(self, attempt_id: str, at: float, cells: int) -> None:
         await self.repo.put(
             WRITE_ATTEMPTS,
             attempt_id,
-            {"at": at, "deadline": at + ATTEMPT_SECONDS, "source": self.source, "cells": cells},
+            {
+                "at": at,
+                "deadline": at + ATTEMPT_SECONDS,
+                "source": self.source,
+                "cells": cells,
+                "kind": self.kind,
+            },
         )
+
+    async def blocker(self, now: float, exclude: str | None = None) -> str | None:
+        return attempt_blocker(self.kind, await self.repo.all(WRITE_ATTEMPTS), now, exclude=exclude)
 
     async def clear(self, attempt_id: str) -> bool:
         try:
@@ -388,6 +455,13 @@ async def write_update(
             before_post=before_post,
         )
 
+    try:
+        blocked = await journal.blocker(clock.now())
+    except RepositoryError:
+        return _storage_failed()
+    if blocked is not None:
+        return WriteResult("refused", f"Nothing was written: {BLOCKED[blocked]}.", blocked)
+
     attempt_id = secrets.token_hex(8)
     post_started = False
     recorded = False
@@ -397,6 +471,14 @@ async def write_update(
     def posting() -> None:
         nonlocal post_started
         post_started = True
+
+    async def last_check() -> str | None:  # the caller's, then the attempts but this one
+        if before_post is not None and (code := await before_post()) is not None:
+            return code
+        try:
+            return await journal.blocker(clock.now(), exclude=attempt_id)
+        except RepositoryError:
+            return "storage_failed"
 
     try:
         try:
@@ -416,7 +498,7 @@ async def write_update(
                 update.rows,
                 update.layout,
                 deadline=deadline,
-                before_post=before_post,
+                before_post=last_check,
                 on_send=posting,
             )
     finally:
@@ -470,6 +552,8 @@ async def _write_and_verify(
     except NotSentError as e:
         if e.code == "storage_failed":
             return _storage_failed()
+        if e.code in BLOCKED:
+            return WriteResult("refused", f"Nothing was written: {BLOCKED[e.code]}.", e.code)
         kind: WriteKind = "refused" if e.code in ("superseded", "switched_off") else "rejected"
         return WriteResult(kind, f"The write failed and nothing was changed ({e}).", e.code)
     except LeagueSheetError as e:
@@ -483,7 +567,7 @@ async def _write_and_verify(
             log.warning("sheet update: %s; checking the tab", lost)
             try:
                 after = await read_league_sheet(repo, source, clock)
-                landed = await _landed(repo, snapshot, after, plan)
+                landed = _landed(after, tab, plan.edits)
             except LeagueSheetError as e:
                 return WriteResult(
                     "unknown",
@@ -587,23 +671,34 @@ def _cell_values(rows: Sequence[TabRow], layout: TabLayout) -> dict[int, dict[st
     return values
 
 
-async def _landed(
-    repo: Repository, snapshot: LeagueSnapshot, sheet: ParsedSheet, plan: UpdatePlan
-) -> bool | None:
-    """After a lost answer: True if the tab holds every new cell, False if it still
-    holds every old one (not applied yet: Google may still apply it), None if
-    neither or unknown."""
-    after = await prepare_update(repo, snapshot, sheet)
-    if after.layout is None:
+def _landed(sheet: ParsedSheet, tab: ParsedTab, edits: Sequence[CellEdit]) -> bool | None:
+    """After a lost answer, from the cell values alone (no matching, no binding
+    writes; either kind of write): True if ``tab`` holds every new cell, False if it
+    still holds every old one (not applied yet: Google may still apply it), None if
+    neither or unknown (the tab gone, recreated or unreadable)."""
+    after = next((t for t in sheet.tabs if t.name == tab.name), None)
+    if (
+        after is None
+        or after.sheet_id != tab.sheet_id
+        or after.status != "ok"
+        or after.payroll is None
+        or after.payroll_range is None
+        or after.header_row is None
+        or after.name_column is None
+        or after.salary_column is None
+    ):
         return None
-    values = _cell_values(after.rows, after.layout)
+    layout = _layout(
+        after, after.payroll_range, after.header_row, after.name_column, after.salary_column
+    )
+    values = _cell_values(tuple(_tab_row(r, "unmatched", None) for r in after.rows), layout)
 
     def holds(row: int, column: str, value: object) -> bool:
         return column in values.get(row, {}) and values[row][column] == value
 
-    if all(holds(e.row, e.column, e.new) for e in plan.edits):
+    if all(holds(e.row, e.column, e.new) for e in edits):
         return True
-    if all(holds(e.row, e.column, e.old) for e in plan.edits):
+    if all(holds(e.row, e.column, e.old) for e in edits):
         return False
     return None
 

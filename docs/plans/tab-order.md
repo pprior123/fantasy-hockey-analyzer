@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **approved, v3.2**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turns arranging on. The owner needs no review of plans.
+Status: **approved, v3.3 (§0.9 pending a strategy check, TO-S2)**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turns arranging on. The owner needs no review of plans.
 
 ## The request
 
@@ -186,7 +186,43 @@ that's not needed anymore".
    - Any unresolved attempt, of either kind, blocks both, as today.
    - With the switch off, nothing changes, fast path included.
    - Banner and log: "Ordered your tab: N rows moved" or the reason.
-8. **Unchanged:** roster sync, its plan, refusals, digest and checks, and SPEC §4a's other rules.
+8. **Unchanged:** roster sync's plan, refusals and digest, and SPEC §4a's other rules. **Changed for sync (TO-R1):**
+   its write takes part in the write generation (§0.9), and its lost-answer check reads values only (TO-3b).
+9. **Concurrency (v3.3, after TO-R1 F1-F6).** The Repository has no multi-document condition, so each rule below is
+   decided inside one document's conditional update.
+   - **The write generation (F1, F4).** One counter document for the league sheet. Every journaled write, sync or
+     arrange, manual or automatic:
+     - reads the generation `G0` **before** the fresh sheet read its plan is built from;
+     - when recording its attempt, moves the counter from `G0` to `G0+1` with a conditional update; if the counter
+       isn't `G0` any more, it refuses ("the tab changed since it was read"), with nothing sent;
+     - in the last check before sending (after the existing attempt blocker), requires the counter still at `G0+1`;
+     - after sending, whatever the result, bumps the counter again (in the `finally`).
+     So a plan is sent only if no other write started or finished between its read and its send. The start bump
+     catches a writer still in flight; the end bump catches one that started and finished inside the window. The
+     existing attempt blocker still covers the check-to-send gap. A failed end bump leaves the attempt record, which
+     the blocker sees. The automatic sync's last check also blocks on any unresolved attempt of either kind, legacy
+     records included; the manual sync keeps its warn-and-allow for an unresolved sync attempt (F4).
+   - **One binding snapshot per arrange (F2).** `prepare_arrange` reads the tab's row bindings once and uses that
+     snapshot for the sync verdict's matching (a non-persisting pass), the planner and the rebinds' expectations.
+     Persisting the rebinds always runs, even with no rebinds (TO-4a's zero-edit "Keep in order" included), and
+     inside that one conditional update also checks **every final key** of a matched player: its current entry must
+     be the snapshot's (absent counts), the rebind's, or the same player `confirmed`. Anything else is "ordering
+     unverified" (§5's TO-3c note is corrected: a confirm at a final key needing no rebind is caught here).
+   - **A player is bound once per tab (F3).** Automatic binding (`tab_reports`) never adds a key for a player who is
+     already bound at another key of the same tab in the current entries. A page matching an old stored sheet can't
+     restore a key the arranger moved. Explicit confirms are unaffected. Cost: a stale key holding a player stops his
+     new key being saved automatically (he is still matched on every page) until a confirm or a rebind replaces it.
+   - **Row bindings carry their tab binding's generation (F5).** The tab-bindings document keeps, per tab, the
+     `binding_rev` at which that tab was last bound or unbound (`tab_rev`). The row-bindings entries of a tab carry
+     the `tab_rev` they were made under (`_rev`; missing reads as 0 on both sides). Every row-binding writer passes
+     the `tab_rev` it read: equal to the stored `_rev`, it applies; higher, it first resets the tab's entries (they
+     belong to an older binding); lower, it writes nothing (a stale writer). `bind_tab`'s cleanup is the same rule
+     with the new `tab_rev`, so a confirm made after a rebind survives it. A writer that finds the tab unbound writes
+     nothing (the sync lost-answer path's `bind_written_rows` included). Readers use a tab's entries only when `_rev`
+     matches the tab's `tab_rev`. Consent's identity uses the tab's `tab_rev`.
+   - **Local JSON is single-writer (F6).** It is the dev store and refuses to run on Vercel; the Repository contract
+     and SPEC §3 say its conditional put is atomic only within one writer. Firestore enforces the condition on the
+     server.
 
 ### Worked example
 
@@ -308,6 +344,18 @@ planner boundary (TO-P2 F8).
      confirmed yet" with its confirm disabled (§5, TO-3b). Tests: the page flows through the services, the switch
      only withdraws, every route refuses while `ARRANGE_ENABLED` is False, and no cell outside the parsed ranges is
      rendered.
+5b. **TO-F1 and TO-F2: the TO-R1 fix round (§0.9),** after TO-4a and before TO-4b; one commit each, split by code
+   area.
+   - **TO-F1, the attempt journal** (`sheet_update.py`, `sheet_auto.py`): the write generation for every journaled
+     write; the automatic sync's last check on either kind (F4); exact salaries in the arrange lost-answer check
+     (F7); the generated property checks position and team too (F8). Tests: each F1 interleaving in both directions
+     (a sync completing and clearing inside an arrange's window, and the inverse), a writer starting and finishing
+     inside the window, a late manual sync against the automatic one, and a late automatic one against the manual.
+   - **TO-F2, the bindings** (`league_sheet.py`, `sheet_arrange.py`, storage docs): one binding snapshot per arrange
+     and the final-key check, zero rebinds included (F2); once per tab (F3); the per-tab `tab_rev` and `_rev` rule,
+     `bind_tab`'s cleanup and the unbound-tab case (F5); local JSON's single-writer contract (F6). Tests: both F2
+     probes, the F3 order (sheet read first, bindings read last) and the left-the-roster test unchanged, the F5
+     confirm-after-rebind and lost-answer-on-unbound-tab interleavings, legacy documents without `_rev`/`tab_rev`.
 6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
    attempts, the flag), the log and banner.
    - Tests:
@@ -420,6 +468,24 @@ document; `storage/firestore.py:86`) and accepts it:
 
 The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
 
+### TO-R1 (implementation review of TO-1..TO-3c, quality-mgr, 2026-12-10, at `40528a9`): changes needed, 8 findings (2 High, 4 Medium, 2 Low)
+
+team-lead checked each against the code (`sheet_arrange.py:88-90, 149, 234, 262-280`; `sheet_update.py:302, 325-326,
+415-432, 480-505`; `sheet_auto.py:354-372`; `league_sheet.py:171-191, 364-380, 460-490`; `local_json.py:13, 76-80`;
+`storage/factory.py:54-58`). All are accepted. F4 and F5's lost-answer half are on today's live sync path, so they
+block merging PR #36, not only enabling.
+
+| # | Severity | Finding | Resolution (v3.3) |
+|---|---|---|---|
+| F1 | High | A stale arrange can undo a completed sync (a successful write deletes its attempt record), and the inverse. | §0.9 the write generation, every journaled write; TO-F1. |
+| F2 | High | Planning and rebinds use different binding reads; the read-back can't see a confirm at an unchanged final key. | §0.9 one snapshot per arrange, and every final key checked in the rebinds' conditional update; TO-F2. §5's TO-3c note corrected. |
+| F3 | Medium | A page holding an old stored sheet can restore a moved key. | §0.9 a player is bound once per tab; TO-F2. |
+| F4 | Medium | The automatic sync's last check misses a new unresolved sync. | §0.9 the generation, and the automatic last check blocks on either kind; TO-F1. |
+| F5 | Medium | `bind_tab`'s two writes can erase a newer confirm; the sync lost-answer path can bind rows on an unbound tab. | §0.9 per-tab `tab_rev` and the `_rev` rule; TO-F2. |
+| F6 | Medium | Local JSON's conditional put is check-then-write. | §0.9 scoped: local JSON is the dev store (refused on Vercel, `factory.py:54-58`), single-writer by contract; TO-F2. |
+| F7 | Low | The arrange lost-answer check uses rounded salaries. | Exact salaries for arrange; sync unchanged; TO-F1. |
+| F8 | Low | The generated property checks only name and salary. | Position and team too; TO-F1. |
+
 ## 5. Implementation notes
 
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does
@@ -457,8 +523,9 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
   - A read-back or storage failure after the write (a conflict after the retries included) is "unknown", as for
     sync: the attempt stays open.
   - The rebinds are all or none. A stale source entry for another player is left in place.
-  - The read-back re-plans from the plan-time bindings plus the rebinds, not current storage; a confirm during the
-    write is caught by the compare-and-set. PAYROLL must equal the pre-write value exactly.
+  - The read-back re-plans from the plan-time bindings plus the rebinds, not current storage. PAYROLL must equal the
+    pre-write value exactly. **Corrected by TO-R1 F2:** the compare-and-set as built checks only the rebinds' keys;
+    §0.9 extends it to every final key.
   - **For TO-4a:** `write_arrange` checks neither `ARRANGE_ENABLED` nor the digest; TO-4a's confirm service does,
     in `before_write`. TO-4a also adds the consent re-check between the read-back and persisting the rebinds (§0.6:
     "only while consent's identities still hold").

@@ -8,7 +8,7 @@ from typing import Any
 from fha.domain.sheet_arrange import Binding
 from fha.services import sheet_arrange
 from fha.services.free_agents import row_key, set_aav_override
-from fha.services.league_sheet import COLLECTION, ROW_BINDINGS, bind_tab, confirm_row
+from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, bind_tab
 from fha.services.sheet_arrange import ARRANGE_ENABLED, prepare_arrange
 from fha.services.sheet_update import (
     ATTEMPT_SECONDS,
@@ -27,6 +27,7 @@ from fha.sources.yahoo.models import RosterEntry
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import confirm
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, yplayer
 from tests.unit.services.test_sheet_update_service import (
     AFTER,
@@ -70,7 +71,7 @@ async def test_prepare_arrange_hands_the_planner_exactly_the_sync_result(
     monkeypatch: Any,
 ) -> None:
     repo = await bound_repo()
-    await confirm_row(repo, "Pinecone", row_key("Jake Oettinger", "G"), "3")
+    await confirm(repo, "Pinecone", row_key("Jake Oettinger", "G"), "3")
     seen: dict[str, Any] = {}
     real = sheet_arrange.plan_arrange
 
@@ -134,7 +135,7 @@ async def test_prepare_arrange_checks_the_fresh_reads_exact_salaries() -> None:
 
 async def test_a_matched_player_with_no_yahoo_name_refuses() -> None:
     repo = await bound_repo()
-    await confirm_row(repo, "Pinecone", row_key("Cy Wall", "LW"), "5")
+    await confirm(repo, "Pinecone", row_key("Cy Wall", "LW"), "5")
     nameless = yplayer("5", "", "Bos", "LW")
     team = replace(ONE, roster=(*ONE.roster[:4], RosterEntry(nameless, "LW")))
     got = await prepare_arrange(
@@ -312,7 +313,7 @@ async def test_a_lost_answer_is_checked_without_matching_or_binding() -> None:
     await set_aav_override(repo, "3", 8_000_000)
     snap = await snapshot()
     digest = (await prepare_update(repo, snap, BEFORE, (9,))).digest
-    before = await repo.get(COLLECTION, ROW_BINDINGS)
+    before = await repo.get(COLLECTION, TAB_BINDINGS)
     result = await write_update(
         repo,
         Clock(),
@@ -323,7 +324,7 @@ async def test_a_lost_answer_is_checked_without_matching_or_binding() -> None:
         (9,),
     )
     assert (result.kind, result.code) == ("unknown", "lost_answer")
-    assert await repo.get(COLLECTION, ROW_BINDINGS) == before
+    assert await repo.get(COLLECTION, TAB_BINDINGS) == before
 
 
 class FailingAll(InMemoryRepository):

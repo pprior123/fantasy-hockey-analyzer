@@ -472,7 +472,7 @@ async def sheet_confirm(
         team = data.view.team(report.team_key)
         if team is None or player_id not in team.player_ids:
             raise InputError("that player isn't on the tab's Yahoo roster")
-        await confirm_row(svc.repo, tab, key, player_id)
+        await confirm_row(svc.repo, tab, key, player_id, report.binding)
     except (InputError, LeagueSheetServiceError, RepositoryError) as e:
         return _back(request, "error", f"{_short(tab)}: {_why(e)}.", anchor="discrepancies")
     return _back(request, "ok", f"{tab}: row matched.", anchor="discrepancies")

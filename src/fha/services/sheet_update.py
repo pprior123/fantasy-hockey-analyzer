@@ -43,6 +43,7 @@ from fha.services.free_agents import load_free_agent_salaries, row_key
 from fha.services.league_sheet import (
     COLLECTION,
     RowMatch,
+    TabBinding,
     TabReport,
     bind_written_rows,
     load_row_bindings,
@@ -86,6 +87,9 @@ class SheetUpdate:
     digest: str = ""
     problem_code: str | None = None
     members: tuple[Member, ...] = ()  # the roster the plan was made with
+    # The tab's binding the plan was matched under (plan tab-order §0.9): the rows the
+    # write adds are bound only while it holds. Not in the digest.
+    binding: TabBinding | None = None
 
 
 async def prepare_update(
@@ -169,6 +173,7 @@ def build_update(
         ticks,
         digest(tab, rows, plan, ticks),
         members=members,
+        binding=report.binding,
     )
 
 
@@ -510,7 +515,7 @@ async def write_update(
             "; ".join(f"{c.action} {c.name}" for c in plan.changes),
         )
         # Google has the change now: from here on, say so whatever fails
-        await bind_written_rows(repo, tab.name, _added_keys(plan, rows, layout))
+        await bind_written_rows(repo, tab.name, _added_keys(plan, rows, layout), update.binding)
         result = await _read_back(repo, clock, source, snapshot, plan, len(plan.edits), after)
         if result.kind == "written":
             result = replace(result, changes=tuple(f"{c.action} {c.name}" for c in plan.changes))

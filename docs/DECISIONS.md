@@ -3166,3 +3166,28 @@ to be conditional in storage; a check in one writer alone can't stop the others.
   without erasing the others, but it can't make that key's write depend on its
   old value, and the local backends would need the same merge.
 - A lock document, which a crashed serverless instance can leave held.
+
+## 2026-12-10 — One bindings document (tab order TO-F2a)
+
+**What.** The row bindings move into the `tab_bindings` document, beside the tab
+bindings: `{entries, binding_rev, tab_rev: {tab: rev}, rows: {tab: {key:
+entry}}, arrange_consent}`. `bind_tab` bumps `binding_rev`, sets the tab's
+`tab_rev` to it and drops the tab's rows in the same compare-and-set. Every row
+writer (`tab_reports`' saves, `confirm_row`, `bind_written_rows`,
+`move_row_bindings`) carries the `(team, tab_rev)` it was validated under and
+writes nothing if the tab is no longer bound to it. Consent's identity uses the
+tab's `tab_rev`, so rebinding another tab leaves it standing. Migration: while
+the document has no `rows`, readers use the old `row_bindings` document and
+`tab_rev` reads 0; the first write copies the old entries in. The old document
+is never written or deleted again. This supersedes the two-document layout in
+the entry above; the compare-and-set itself is unchanged.
+
+**Why.** Two documents meant `bind_tab`'s second write could erase a confirm
+made after the rebind, and a write validated before a rebind (an Admin POST, a
+sync that landed or lost its answer) could bind rows on an unbound or rebound
+tab (quality-mgr TO-R1 F5, TO-S2 point 4). One document makes the binding and
+its rows change together.
+
+**Alternatives.** A per-row `_rev` in the old document (plan v3.3): it left a
+cleanup lag between the two documents. A tombstone per unbound tab: the same
+lag, and more state. Details: `docs/plans/tab-order.md` §0.9.

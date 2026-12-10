@@ -1,7 +1,7 @@
 """Tidying the owner's tab and consent to keep it in order (plan
 docs/plans/tab-order.md §0.5, §0.6; TO-4a): the signed preview, the confirm,
 the zero-edit "Keep in order", consent's identities and its withdrawal, and
-``binding_rev``."""
+``binding_rev`` and the tab's ``tab_rev`` (§0.9)."""
 
 from dataclasses import replace
 from typing import Any
@@ -30,6 +30,7 @@ from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import current_binding
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO
 from tests.unit.services.test_sheet_arrange_service import SYNCED
 from tests.unit.services.test_sheet_arrange_write import ARRANGED, NEW_KEY, OLD_KEY, pinecone
@@ -136,7 +137,7 @@ async def test_a_confirmed_tidy_writes_persists_its_rebinds_and_then_saves_conse
         "tab": "Pinecone",
         "sheet_id": 1,
         "team_key": ONE.team_key,
-        "binding_rev": 2,
+        "tab_rev": 1,  # Pinecone's: bound first
         "since": Clock().now(),
     }
     assert SHEET not in str(await repo.get(COLLECTION, TAB_BINDINGS))  # only its hash
@@ -178,7 +179,8 @@ async def test_a_change_between_preview_and_confirm_is_refused_and_nothing_writt
         shown.digest, live(SYNCED, TAB_TWO), repo=repo, sheet=OTHER_SHEET
     )
     assert (result.code, writer.writes) == ("tab_changed", [])  # another spreadsheet
-    await bind_tab(repo, "Maple", None)  # a binding changed: binding_rev moved
+    await bind_tab(repo, "Pinecone", None)  # the tab rebound to its team: tab_rev moved
+    await bind_tab(repo, "Pinecone", ONE.team_key)
     result, writer = await confirm(shown.digest, live(SYNCED, TAB_TWO), repo=repo)
     assert (result.code, writer.writes) == ("tab_changed", [])
     assert await consent(repo) is None
@@ -189,15 +191,16 @@ async def test_a_binding_change_during_the_write_leaves_rebinds_and_consent_unsa
     repo = await bound_repo()
     shown = await preview(live(SYNCED, TAB_TWO), repo)
 
-    async def rebind_maple() -> None:  # just before the batch is sent
-        await bind_tab(repo, "Maple", None)
+    async def rebind_pinecone() -> None:  # just before the batch is sent
+        await bind_tab(repo, "Pinecone", None)
+        await bind_tab(repo, "Pinecone", ONE.team_key)
 
     result, writer = await confirm(
         shown.digest,
         live(SYNCED, TAB_TWO),
         live(ARRANGED, TAB_TWO),
         repo=repo,
-        before_post=rebind_maple,
+        before_post=rebind_pinecone,
     )
 
     assert (result.kind, result.code, result.applied) == ("written", "binding_changed", "yes")
@@ -206,10 +209,28 @@ async def test_a_binding_change_during_the_write_leaves_rebinds_and_consent_unsa
         "binding changed during the write. Open Tidy my tab again."
     )
     assert len(writer.writes) == 1
-    assert OLD_KEY in await pinecone(repo)
-    assert NEW_KEY not in await pinecone(repo)
+    assert await pinecone(repo) == {}  # the rebind dropped the rows; no rebind persisted
     assert await consent(repo) is None
     assert await repo.all(WRITE_ATTEMPTS) == {}  # the cells are verified
+
+
+async def test_another_tab_rebound_during_the_write_leaves_consent_saved() -> None:
+    repo = await bound_repo()
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+
+    async def rebind_maple() -> None:
+        await bind_tab(repo, "Maple", None)
+
+    result, _ = await confirm(
+        shown.digest,
+        live(SYNCED, TAB_TWO),
+        live(ARRANGED, TAB_TWO),
+        repo=repo,
+        before_post=rebind_maple,
+    )
+    assert (result.kind, result.code) == ("written", None), result.message
+    assert NEW_KEY in await pinecone(repo)
+    assert (await consent(repo))["tab_rev"] == 1
 
 
 async def test_a_recreated_tab_in_the_read_back_leaves_rebinds_and_consent_unsaved() -> None:
@@ -228,7 +249,7 @@ async def test_ordering_unverified_saves_no_consent() -> None:
     shown = await preview(live(SYNCED, TAB_TWO), repo)
 
     async def admin_confirm() -> None:
-        await confirm_row(repo, "Pinecone", NEW_KEY, "1")
+        await confirm_row(repo, "Pinecone", NEW_KEY, "1", await current_binding(repo, "Pinecone"))
 
     result, _ = await confirm(
         shown.digest,
@@ -260,7 +281,8 @@ async def test_consent_lost_to_a_bind_after_the_write_is_reported() -> None:
         nonlocal armed
         if armed and doc_id == TAB_BINDINGS and CONSENT in doc:  # consent's save
             armed = False
-            await bind_tab(repo, "Maple", None)
+            await bind_tab(repo, "Pinecone", None)
+            await bind_tab(repo, "Pinecone", ONE.team_key)
         await real(collection, doc_id, doc, version)
 
     repo.put_if = put_if  # type: ignore[method-assign]
@@ -270,7 +292,7 @@ async def test_consent_lost_to_a_bind_after_the_write_is_reported() -> None:
     assert (result.kind, result.code) == ("written", "consent_unsaved")
     assert result.message.endswith('"Keep in order" wasn\'t turned on: open Tidy my tab again.')
     assert len(writer.writes) == 1
-    assert NEW_KEY in await pinecone(repo)
+    assert await pinecone(repo) == {}  # persisted, then dropped by the rebind
     assert await consent(repo) is None
 
 
@@ -285,7 +307,7 @@ async def test_keep_in_order_saves_consent_with_no_google_write() -> None:
     result = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo)
     assert (result.kind, result.code, result.attempted) == ("up_to_date", None, 0)
     assert result.message == "Pinecone is in order. The app will keep it in order."
-    assert (await consent(repo))["binding_rev"] == 2
+    assert (await consent(repo))["tab_rev"] == 1
     assert await holds(repo, live(ARRANGED, TAB_TWO))
 
 
@@ -434,11 +456,23 @@ async def test_a_competing_bind_cannot_lose_an_increment() -> None:
     assert (await repo.get(COLLECTION, TAB_BINDINGS))["entries"] == {}
 
 
-async def test_a_bind_keeps_consent_stored_but_void() -> None:
+async def test_another_tabs_bind_keeps_consent_and_the_tabs_own_voids_it() -> None:
     repo = await kept_repo()
-    await bind_tab(repo, "Maple", None)
-    assert (await consent(repo))["binding_rev"] == 2
+    await bind_tab(repo, "Maple", None)  # another tab: binding_rev moves, tab_rev doesn't
     assert await rev(repo) == 3
+    assert await holds(repo, live(ARRANGED, TAB_TWO))
+    await bind_tab(repo, "Pinecone", None)
+    await bind_tab(repo, "Pinecone", ONE.team_key)  # the same team, a new tab_rev
+    assert (await consent(repo))["tab_rev"] == 1  # stored, but void
+    assert (await repo.get(COLLECTION, TAB_BINDINGS))["tab_rev"]["Pinecone"] == 5
+    assert not await holds(repo, live(ARRANGED, TAB_TWO))
+
+
+async def test_a_consent_record_from_before_tab_rev_never_holds() -> None:
+    repo = await kept_repo()
+    doc = await repo.get(COLLECTION, TAB_BINDINGS)
+    old = {k: v for k, v in doc[CONSENT].items() if k != "tab_rev"} | {"binding_rev": 1}
+    await repo.put(COLLECTION, TAB_BINDINGS, {**doc, CONSENT: old})
     assert not await holds(repo, live(ARRANGED, TAB_TWO))
 
 

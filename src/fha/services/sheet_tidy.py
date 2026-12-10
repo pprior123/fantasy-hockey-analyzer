@@ -4,7 +4,7 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
 - ``preview_tidy``: the arrange plan from one fresh read, signed by a digest
   that covers ``kind``, the edits, rebinds and refusals, and the identities
   (the spreadsheet's hash, the tab's title and Google ``sheet_id``, the team,
-  ``binding_rev``).
+  the tab's ``tab_rev``).
 - ``confirm_tidy`` ("Tidy and keep in order"): re-reads and re-plans, refuses
   on a digest mismatch, writes through ``write_arrange``, and saves consent
   only after a full success.
@@ -12,8 +12,9 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
   consent, with no Google write.
 - ``consent_holds`` and ``withdraw_consent``.
 
-Consent lives in the tab-bindings document beside ``binding_rev``, so it is
-saved by one compare-and-set that also checks the binding it was given for.
+Consent lives in the tab-bindings document beside the tab's ``tab_rev``, so it
+is saved by one compare-and-set that also checks the binding it was given for.
+Rebinding another tab leaves it standing (plan tab-order §0.9).
 Every entry point but the withdrawal refuses while ``ARRANGE_ENABLED`` is False:
 turning consent off is always allowed. The spreadsheet ID itself is never
 stored, only its SHA-256.
@@ -29,7 +30,7 @@ from typing import Any
 from fha.services import sheet_arrange
 from fha.services.clock import Clock
 from fha.services.documents import update_document
-from fha.services.league_sheet import BINDING_REV, COLLECTION, TAB_BINDINGS
+from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, tab_rev
 from fha.services.sheet_arrange import ArrangeUpdate, prepare_arrange, write_arrange
 from fha.services.sheet_update import (
     BLOCKED,
@@ -61,7 +62,7 @@ class Identity:
     tab: str
     sheet_id: int  # Google's tab ID, from the fresh read
     team_key: str
-    binding_rev: int
+    tab_rev: int  # the tab's, from the bindings document (§0.9)
 
 
 @dataclass(frozen=True)
@@ -116,7 +117,7 @@ def _identity(
         tab,
         found.sheet_id,
         team_key,
-        int(doc.get(BINDING_REV, 0)),
+        tab_rev(doc, tab),
     )
 
 
@@ -129,7 +130,7 @@ def _stored(doc: dict[str, Any]) -> Identity | None:
         consent["tab"],
         consent["sheet_id"],
         consent["team_key"],
-        consent["binding_rev"],
+        consent.get("tab_rev", -1),  # a record from before tab_rev never holds
     )
 
 
@@ -147,7 +148,7 @@ async def consent_holds(
     repo: Repository, spreadsheet_id: str, sheet: ParsedSheet, tab: str, team_key: str
 ) -> bool:
     """Consent is stored and every identity it was given for still holds: the
-    configured spreadsheet, the binding's tab, team and ``binding_rev``, and the
+    configured spreadsheet, the binding's tab, team and ``tab_rev``, and the
     tab's ``sheet_id`` in ``sheet`` (a fresh read)."""
     doc = await _bindings_doc(repo)
     now = _identity(doc, spreadsheet_id, sheet, tab, team_key)
@@ -155,8 +156,8 @@ async def consent_holds(
 
 
 async def _save_consent(repo: Repository, identity: Identity, since: float) -> bool:
-    """Store consent for ``identity``, only while its binding and ``binding_rev``
-    still hold, in the same compare-and-set. False if they no longer do."""
+    """Store consent for ``identity``, only while its binding and the tab's
+    ``tab_rev`` still hold, in the same compare-and-set. False if they no longer do."""
     held = True
 
     def save(doc: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -164,7 +165,7 @@ async def _save_consent(repo: Repository, identity: Identity, since: float) -> b
         doc = doc or {}
         held = (
             doc.get("entries", {}).get(identity.tab) == identity.team_key
-            and int(doc.get(BINDING_REV, 0)) == identity.binding_rev
+            and tab_rev(doc, identity.tab) == identity.tab_rev
         )
         if not held:
             return None

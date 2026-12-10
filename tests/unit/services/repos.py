@@ -2,7 +2,16 @@
 
 from typing import Any
 
+from fha.services.league_sheet import (
+    COLLECTION,
+    ROWS,
+    TAB_BINDINGS,
+    TabBinding,
+    confirm_row,
+    load_bindings,
+)
 from fha.storage.memory import InMemoryRepository
+from fha.storage.repository import Repository
 
 
 class CountingRepository(InMemoryRepository):
@@ -22,3 +31,27 @@ class CountingRepository(InMemoryRepository):
     async def replace_all(self, collection: str, docs: Any) -> None:
         self.writes += 1
         await super().replace_all(collection, docs)
+
+
+async def put_rows(repo: Repository, rows: dict[str, dict[str, Any]]) -> None:
+    """Store these row bindings (tab -> row key -> entry) in the bindings document,
+    as a fixture: the tab bindings and their tab_rev stay."""
+    doc = await repo.get(COLLECTION, TAB_BINDINGS) or {}
+    await repo.put(COLLECTION, TAB_BINDINGS, {**doc, ROWS: rows})
+
+
+async def stored_rows(repo: Repository) -> dict[str, Any]:
+    """The bindings document's rows field ({} if none)."""
+    return dict((await repo.get(COLLECTION, TAB_BINDINGS) or {}).get(ROWS, {}))
+
+
+async def current_binding(repo: Repository, tab: str) -> TabBinding | None:
+    """The tab's binding as stored now. Tests only: the app's writers carry the
+    binding they validated under, never a fresh read (plan tab-order §0.9)."""
+    return (await load_bindings(repo)).binding(tab)
+
+
+async def confirm(repo: Repository, tab: str, key: str, player_id: str) -> None:
+    """``confirm_row`` under the tab's binding as stored now (a validated report's,
+    in the app)."""
+    await confirm_row(repo, tab, key, player_id, await current_binding(repo, tab))

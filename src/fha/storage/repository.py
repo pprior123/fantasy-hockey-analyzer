@@ -9,7 +9,10 @@ Two of them make a compare-and-set: ``get_versioned`` reads a document with
 an opaque version, and ``put_if`` writes it only if that version still holds
 (``RepositoryConflictError`` otherwise). Documents with more than one writer (the
 league sheet's bindings) are written that way (``services.documents``);
-``put`` stays a plain replace for the rest.
+``put`` stays a plain replace for the rest. Firestore enforces ``put_if``'s
+condition on the server. The local JSON file's check and write are atomic only
+within one serialized writer for the whole file: it is the dev store, refused on
+Vercel, and must not be shared by concurrent processes (plan tab-order §0.9, F6).
 ``check_document`` and ``check_id`` hold the rules they share, including
 Firestore's limits, so the in-memory and file backends refuse what
 Firestore would.

@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from fha.domain.names import normalize_name
 from fha.services.free_agents import row_key
-from fha.services.league_sheet import COLLECTION, confirm_row
+from fha.services.league_sheet import COLLECTION
 from fha.services.refresh import CACHE, Cached, RefreshService, save_cached
 from fha.services.sheet_auto import (
     AUTO_LOG,
@@ -33,6 +33,7 @@ from fha.sources.yahoo.fake import FakeYahooSource
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from fha.web.context import Services
+from tests.unit.services.repos import confirm
 from tests.unit.services.test_refresh import FailingSource
 from tests.unit.web.helpers import T0, FakeClock, logged_in, make_app
 from tests.unit.web.test_screens import MINE, SNAP
@@ -63,7 +64,7 @@ def trigger(html: str) -> float | None:
 
 def with_identified_drop() -> tuple[Services, LiveSheet]:
     svc, sheet = writable(mine_tab())
-    asyncio.run(confirm_row(svc.repo, "Mine", row_key("Zed Nobody", "C"), "departed"))
+    asyncio.run(confirm(svc.repo, "Mine", row_key("Zed Nobody", "C"), "departed"))
     return svc, sheet
 
 

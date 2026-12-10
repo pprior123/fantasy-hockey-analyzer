@@ -11,8 +11,9 @@ file's format is unchanged and two processes on one file still see each
 other's writes. A document rewritten with the very same content keeps its
 version; a compare-and-set that then succeeds is still right, because the
 caller's change applies to exactly what it read. The check and the write
-are not atomic across processes (no file lock): fine for a dev and demo
-store, where Firestore's precondition is the real guarantee.
+are not atomic across processes (no file lock): the contract is one
+serialized writer for the whole file (the Repository docstring). Fine for a
+dev and demo store, where Firestore's precondition is the real guarantee.
 """
 
 from __future__ import annotations

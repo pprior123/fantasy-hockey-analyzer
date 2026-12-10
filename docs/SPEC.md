@@ -152,7 +152,10 @@ tests:
 - `Repository` — players, stats cache + timestamp, salaries, name bindings,
   aliases, Yahoo tokens, config, NHL schedules by date. A versioned read and
   a conditional put make a compare-and-set for documents with competing
-  writers (the league sheet's bindings; DECISIONS 2026-12-10).
+  writers (the league sheet's bindings; DECISIONS 2026-12-10). Firestore
+  enforces the put's condition on the server; the dev `LocalJsonRepository`
+  checks and writes atomically only within one serialized writer for the
+  whole file, so it must not be shared by concurrent processes.
 - `Clock` — injectable, so cache-TTL logic is testable.
 
 ## 4. Data sources

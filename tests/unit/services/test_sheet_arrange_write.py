@@ -11,10 +11,11 @@ from fha.services import sheet_arrange
 from fha.services.free_agents import row_key
 from fha.services.league_sheet import (
     COLLECTION,
-    ROW_BINDINGS,
+    TAB_BINDINGS,
     bind_tab,
-    confirm_row,
+    load_league_sheet,
     move_row_bindings,
+    tab_reports,
     unsaved_tab_reports,
 )
 from fha.services.sheet_arrange import prepare_arrange, write_arrange
@@ -24,6 +25,7 @@ from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryConflictError, RepositoryError
 from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import confirm, current_binding, stored_rows
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO, Interleaved
 from tests.unit.services.test_sheet_arrange_service import LOST, SYNCED, attempt
 from tests.unit.services.test_sheet_update_service import (
@@ -89,12 +91,11 @@ async def arrange(
 
 
 async def pinecone(repo: InMemoryRepository) -> dict[str, Any]:
-    doc = await repo.get(COLLECTION, ROW_BINDINGS)
-    return dict(doc["entries"]["Pinecone"]) if doc is not None else {}
+    return dict((await stored_rows(repo)).get("Pinecone", {}))
 
 
 async def stored(repo: InMemoryRepository) -> Any:
-    return await repo.get(COLLECTION, ROW_BINDINGS)
+    return await repo.get(COLLECTION, TAB_BINDINGS)
 
 
 # ---------------------------------------------------------------- the verified write
@@ -128,9 +129,16 @@ async def test_an_arrangement_is_written_read_back_and_its_rebinds_persisted() -
 
 async def test_a_rebind_with_no_stored_how_stores_the_plans_own_match() -> None:
     repo = await bound_repo()
-    await confirm_row(repo, "Pinecone", "other|C", "1")  # untouched
+    await confirm(repo, "Pinecone", "other|C", "1")  # untouched
     rebind = Rebind("2", OLD_KEY, NEW_KEY, None)
-    conflicts = await move_row_bindings(repo, "Pinecone", [rebind], {}, {"2": "auto:surname"})
+    conflicts = await move_row_bindings(
+        repo,
+        "Pinecone",
+        [rebind],
+        {},
+        {"2": "auto:surname"},
+        await current_binding(repo, "Pinecone"),
+    )
     assert conflicts == ()
     assert await pinecone(repo) == {
         "other|C": {"player_id": "1", "how": "confirmed"},
@@ -140,9 +148,11 @@ async def test_a_rebind_with_no_stored_how_stores_the_plans_own_match() -> None:
 
 async def test_a_source_bound_meanwhile_to_another_player_is_a_conflict_and_stays() -> None:
     repo = await bound_repo()
-    await confirm_row(repo, "Pinecone", OLD_KEY, "1")  # was unbound when planned
+    await confirm(repo, "Pinecone", OLD_KEY, "1")  # was unbound when planned
     rebind = Rebind("2", OLD_KEY, NEW_KEY, None)
-    conflicts = await move_row_bindings(repo, "Pinecone", [rebind], {}, {"2": "auto:exact"})
+    conflicts = await move_row_bindings(
+        repo, "Pinecone", [rebind], {}, {"2": "auto:exact"}, await current_binding(repo, "Pinecone")
+    )
     assert conflicts == (OLD_KEY,)
     assert await pinecone(repo) == {OLD_KEY: {"player_id": "1", "how": "confirmed"}}
 
@@ -220,10 +230,10 @@ async def test_the_read_backs_matching_pass_saves_no_binding() -> None:
     # Maple's row now reads "Moss": a page load would save that automatic match.
     moss = replace(TAB_TWO, players=[TAB_TWO.players[0], s.Player("Moss", "D", "SEA", 2_000_000)])
     repo = await planned_repo()
-    maple = (await stored(repo))["entries"]["Maple"]
+    maple = (await stored_rows(repo))["Maple"]
     result, _, _ = await arrange(live(SYNCED, TAB_TWO), live(ARRANGED, moss), repo=repo)
     assert result.kind == "written", result.message
-    assert (await stored(repo))["entries"]["Maple"] == maple
+    assert (await stored_rows(repo))["Maple"] == maple
     assert row_key("Moss", "D") not in maple
 
 
@@ -231,6 +241,7 @@ async def test_unsaved_reports_match_with_the_given_bindings_and_save_nothing() 
     repo = InMemoryRepository()
     await bind_tab(repo, "Pinecone", ONE.team_key)
     await bind_tab(repo, "Maple", TWO.team_key)
+    before = await stored(repo)
     snap = await snapshot()
     sheet = live(ARRANGED, TAB_TWO)
     # A binding given in memory is used as stored: Wall's row keeps its given "how".
@@ -249,7 +260,7 @@ async def test_unsaved_reports_match_with_the_given_bindings_and_save_nothing() 
         "Dee Hill": "11",
         "Moss, Eve": "12",
     }
-    assert await stored(repo) is None
+    assert await stored(repo) == before
 
 
 # ---------------------------------------------------------------- the rebinds' compare-and-set
@@ -260,7 +271,7 @@ async def test_an_admin_confirm_during_the_write_stands_and_ordering_is_unverifi
         repo = await planned_repo()
 
         async def admin_confirm(repo: Any = repo, key: str = key) -> None:
-            await confirm_row(repo, "Pinecone", key, "1")
+            await confirm(repo, "Pinecone", key, "1")
 
         result, writer, _ = await arrange(
             live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, before_post=admin_confirm
@@ -290,7 +301,7 @@ async def test_a_confirm_between_the_rebinds_read_and_write_is_re_checked() -> N
 
     async def arm() -> None:  # after the plan: the next bindings write is the rebinds'
         async def admin_confirm() -> None:
-            await confirm_row(repo, "Pinecone", NEW_KEY, "1")
+            await confirm(repo, "Pinecone", NEW_KEY, "1")
 
         repo.between = admin_confirm
 
@@ -305,7 +316,7 @@ async def test_a_source_confirmed_for_the_same_player_meanwhile_carries_confirme
     repo = await planned_repo()
 
     async def admin_confirm() -> None:
-        await confirm_row(repo, "Pinecone", OLD_KEY, "2")
+        await confirm(repo, "Pinecone", OLD_KEY, "2")
 
     result, _, _ = await arrange(
         live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, before_post=admin_confirm
@@ -320,7 +331,7 @@ async def test_a_destination_confirmed_for_the_same_player_keeps_confirmed() -> 
     repo = await planned_repo()
 
     async def admin_confirm() -> None:
-        await confirm_row(repo, "Pinecone", NEW_KEY, "2")
+        await confirm(repo, "Pinecone", NEW_KEY, "2")
 
     result, _, _ = await arrange(
         live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, before_post=admin_confirm
@@ -443,8 +454,10 @@ async def test_a_caller_check_that_passes_lets_the_write_go_on() -> None:
 
 async def test_no_rebinds_write_nothing() -> None:
     repo = await bound_repo()
-    assert await move_row_bindings(repo, "Pinecone", [], {}, {}) == ()
-    assert await stored(repo) is None
+    binding = await current_binding(repo, "Pinecone")
+    before = await stored(repo)
+    assert await move_row_bindings(repo, "Pinecone", [], {}, {}, binding) == ()
+    assert await stored(repo) == before
 
 
 def test_the_in_memory_rebinds_leave_another_players_source_alone() -> None:
@@ -455,11 +468,39 @@ def test_the_in_memory_rebinds_leave_another_players_source_alone() -> None:
 
 async def test_one_conflicting_rebind_stops_them_all() -> None:
     repo = await bound_repo()
-    await confirm_row(repo, "Pinecone", "b new|C", "7")  # another player took b's destination
+    await confirm(repo, "Pinecone", "b new|C", "7")  # another player took b's destination
     rebinds = [
         Rebind("2", "a old|G", "a new|G", "auto:exact"),
         Rebind("3", "b old|C", "b new|C", None),
     ]
-    conflicts = await move_row_bindings(repo, "Pinecone", rebinds, {}, {"3": "auto:exact"})
+    conflicts = await move_row_bindings(
+        repo, "Pinecone", rebinds, {}, {"3": "auto:exact"}, await current_binding(repo, "Pinecone")
+    )
     assert conflicts == ("b new|C",)
     assert await pinecone(repo) == {"b new|C": {"player_id": "7", "how": "confirmed"}}
+
+
+async def test_a_tab_rebound_during_the_write_leaves_the_rebinds_unpersisted() -> None:
+    """TO-F2a: the rebinds carry the arrange snapshot's binding. With no consent
+    check (``before_rebind``), a rebind of the tab to the same team during the
+    write still stops them: "ordering unverified"."""
+    repo = await planned_repo()
+
+    before = await pinecone(repo)
+
+    async def rebind() -> None:
+        await bind_tab(repo, "Pinecone", None)
+        await bind_tab(repo, "Pinecone", ONE.team_key)
+        # a page load re-saves the same matches under the new binding, so only the
+        # binding, not a row, differs from the arrange's snapshot
+        stored = await load_league_sheet(repo)
+        assert stored is not None
+        await tab_reports(repo, stored[0], (await snapshot()).teams, Aliases())
+        assert await pinecone(repo) == before
+
+    result, writer, _ = await arrange(
+        live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, before_post=rebind
+    )
+    assert (result.kind, result.code) == ("written", "ordering_unverified"), result.message
+    assert len(writer.writes) == 1
+    assert await pinecone(repo) == before  # no rebind persisted

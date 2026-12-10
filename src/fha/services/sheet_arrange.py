@@ -217,7 +217,7 @@ async def write_arrange(
             log.warning("sheet arrange: rebinds not persisted (%s)", code)
             return unsaved(code, "the tab or its binding changed during the write")
         conflicts = await move_row_bindings(
-            repo, tab.name, plan.rebinds, update.bindings, update.hows
+            repo, tab.name, plan.rebinds, update.bindings, update.hows, update.sync.binding
         )
         if conflicts:
             log.warning("sheet arrange: rebinds not persisted, %d key(s) changed", len(conflicts))

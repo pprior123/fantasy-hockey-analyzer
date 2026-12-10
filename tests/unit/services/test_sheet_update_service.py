@@ -11,7 +11,7 @@ import respx
 
 from fha.domain.sheet_update import Change
 from fha.services.free_agents import row_key, set_aav_override
-from fha.services.league_sheet import COLLECTION, ROW_BINDINGS, bind_tab, tab_reports
+from fha.services.league_sheet import TAB_BINDINGS, bind_tab, tab_reports
 from fha.services.sheet_update import build_update, prepare_update, write_update
 from fha.sources.league_sheet.grid import Grid, Tab
 from fha.sources.league_sheet.models import LeagueSheetError
@@ -25,6 +25,7 @@ from fha.sources.yahoo.models import RosterSlot
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import stored_rows
 from tests.unit.services.snapshots import synthetic_snapshot
 from tests.unit.services.test_league_sheet_service import NO_ALIASES, ONE, TAB_ONE, TAB_TWO, TWO
 
@@ -251,7 +252,7 @@ async def test_a_confirmed_plan_is_written_bound_and_read_back() -> None:
         "E10": None,
         "F10": None,
     }
-    bindings = (await repo.get(COLLECTION, ROW_BINDINGS) or {})["entries"]["Pinecone"]
+    bindings = (await stored_rows(repo))["Pinecone"]
     assert {"player_id": "3", "how": "written"} in bindings.values()
 
 
@@ -357,7 +358,7 @@ async def test_storage_failure_while_saving_or_planning_a_read_returns_unreadabl
     repo.collections = (await bound_repo()).collections
     snap = await snapshot()
     fake = FakeLeagueSheetWriter()
-    for fail_on, code in [("latest", "sheet_unreadable"), (ROW_BINDINGS, "storage_failed")]:
+    for fail_on, code in [("latest", "sheet_unreadable"), (TAB_BINDINGS, "storage_failed")]:
         repo.fail_on = fail_on
         result = await write_update(repo, Clock(), Reads(BEFORE), fake, snap, "x", (9,))
         assert_outcome(result, "unreadable", code)
@@ -499,7 +500,7 @@ async def test_a_lost_answer_with_the_change_on_the_tab_is_a_write() -> None:
     )
     assert result.written == 7
     assert_outcome(result, "written", attempted=7, applied="yes", payroll=16_400_000)
-    bindings = (await repo.get(COLLECTION, ROW_BINDINGS) or {})["entries"]["Pinecone"]
+    bindings = (await stored_rows(repo))["Pinecone"]
     assert {"player_id": "3", "how": "written"} in bindings.values()
 
 
@@ -513,7 +514,7 @@ async def test_a_lost_answer_with_the_tab_unchanged_is_not_called_a_failure() ->
         "shows no change yet, but Google may still apply it. Open this page again in a "
         "minute before writing again."
     )
-    bindings = (await repo.get(COLLECTION, ROW_BINDINGS) or {}).get("entries", {})
+    bindings = await stored_rows(repo)
     assert "written" not in repr(bindings)
 
 

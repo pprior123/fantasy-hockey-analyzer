@@ -434,6 +434,9 @@ The plan is approved. TO-2 and TO-3a can go in either order; TO-3b needs both.
   - A named IR-labelled row outside the IR block is filtered as `plan_update` does; sync refuses it, so "Update
     your tab first".
   - `Rebind.how` is the source key's stored `how`, or None when that key has no stored binding for this player.
+- **TO-3b (team-lead, 2026-12-10):** `prepare_arrange(repo, clock, source, snapshot)` reads the sheet fresh but
+  takes the Yahoo snapshot from its caller, as `write_update` does. The caller must pass a fresh roster: TO-4's
+  routes fetch with `page_data(force=True)`; TO-5 passes the check's own fresh read.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

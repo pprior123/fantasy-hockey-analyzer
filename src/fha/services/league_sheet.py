@@ -6,7 +6,8 @@
   proposes a team by roster-name overlap.
 - Each sheet row is matched **within the bound team's roster** (roster
   scope, SPEC §6). Automatic matches are persisted like confirmed ones, so a
-  row is never re-matched by name once bound (``tab_reports``).
+  row is never re-matched by name once bound (``tab_reports``), but a player
+  is saved automatically at one key per tab only (plan tab-order §0.9).
 - ``TabReport`` is the discrepancy report: Yahoo roster players missing
   from the tab, tab rows not on the Yahoo roster, and a tab payroll that
   differs from the sum of its matched counted rows.
@@ -87,6 +88,11 @@ class Bindings:
     def binding(self, tab: str) -> TabBinding | None:
         team = self.tabs.get(tab)
         return None if team is None else TabBinding(team, self.tab_rev.get(tab, 0))
+
+    def entries(self, tab: str) -> dict[str, Binding]:
+        """The tab's row bindings (row key -> player ID and how it was bound)."""
+        rows = self.rows.get(tab, {})
+        return {key: Binding(e["player_id"], e.get("how")) for key, e in rows.items()}
 
 
 # ---------------------------------------------------------------- the stored sheet
@@ -439,10 +445,16 @@ async def tab_reports(
 ) -> list[TabReport]:
     """Every tab's report; new automatic row matches are persisted (bind once).
 
-    The matches are made against the bindings as read (the snapshot). Each new
-    one is saved only where the stored entry is still the snapshot's (absent
-    counts): an entry another writer changed meanwhile (an owner's confirm, a
-    move by the arranger) stands, and the next report re-matches that row."""
+    The matches are made against the bindings as read (the snapshot), read after
+    ``sheet``. Each new one is saved only where the stored entry is still the
+    snapshot's (absent counts): an entry another writer changed meanwhile (an
+    owner's confirm, a move by the arranger) stands, and the next report
+    re-matches that row. An automatic save binds a player once per tab (plan
+    tab-order §0.9): no key is saved for a player the current rows already bind
+    at another key of that tab, so a page matching an old stored sheet can't
+    restore a key the arranger moved. When such a save is suppressed and the
+    row's key holds another player, that entry is deleted in the same update: it
+    no longer names the row's player, so it must not prove a drop later."""
     snapshot = await load_bindings(repo)
     reports = match_reports(
         sheet, teams, aliases, snapshot.tabs, snapshot.rows, tab_revs=snapshot.tab_rev
@@ -460,14 +472,22 @@ async def tab_reports(
 
     def save(doc: dict[str, Any], rows: dict[str, Any]) -> dict[str, Any] | None:
         # each only while its tab keeps the snapshot's binding and the entry is unchanged
-        kept = {
-            k: e
-            for k, (seen, e) in new.items()
-            if holds(doc, k[0], bound_at[k[0]]) and rows.get(k[0], {}).get(k[1]) == seen
-        }
-        for (tab, key), entry in kept.items():
-            rows[tab] = {**rows.get(tab, {}), key: entry}
-        return {**doc, ROWS: rows} if kept else None
+        changed = False
+        for (tab, key), (seen, entry) in new.items():
+            current = rows.get(tab, {})
+            if not holds(doc, tab, bound_at[tab]) or current.get(key) != seen:
+                continue
+            elsewhere = any(
+                k != key and e["player_id"] == entry["player_id"] for k, e in current.items()
+            )
+            if not elsewhere:
+                rows[tab] = {**current, key: entry}
+            elif seen is not None:  # held another player: it no longer names this row's
+                rows[tab] = {k: e for k, e in current.items() if k != key}
+            else:
+                continue
+            changed = True
+        return {**doc, ROWS: rows} if changed else None
 
     if new:
         await _update_bindings(repo, save)
@@ -568,6 +588,9 @@ async def bind_written_rows(
     return held
 
 
+BindingsChange = Callable[[dict[str, Any]], dict[str, Any]]
+
+
 async def move_row_bindings(
     repo: Repository,
     tab: str,
@@ -575,30 +598,41 @@ async def move_row_bindings(
     seen: Mapping[str, Binding],
     hows: Mapping[str, str | None],
     binding: TabBinding | None,
+    *,
+    finals: Mapping[str, str] | None = None,
+    also: BindingsChange | None = None,
 ) -> tuple[str, ...]:
     """Move each rebind's binding from its old row key to its new one, all or none
-    (plan tab-order §0.6), by one compare-and-set on the current entries.
+    (plan tab-order §0.6), by one compare-and-set on the current entries, after
+    checking every final key (§0.9, F2). It runs even with no rebinds.
 
-    A rebind conflicts unless its destination key is unbound or bound to the same
-    player, and its source key still holds ``seen``'s entry (the bindings the plan
-    was made with; absent counts). A source the owner confirmed for the same player
-    meanwhile is no conflict: the moved binding carries ``confirmed``. A rebind with
-    no ``how`` stores ``hows``' (the plan's own match). On any conflict nothing is
-    written, and the conflicting keys are returned: another writer's binding stands.
-    A tab no longer bound to ``binding`` (the arrange snapshot's) conflicts on every
-    rebind key."""
+    ``seen`` is the arrange's one snapshot of the tab's bindings; ``finals`` maps
+    each matched player's final row key to the planned player. A rebind conflicts
+    unless its destination key is unbound or bound to the same player, and its
+    source key still holds ``seen``'s entry (absent counts). A source the owner
+    confirmed for the same player meanwhile is no conflict: the moved binding
+    carries ``confirmed``. A rebind with no ``how`` stores ``hows``' (the plan's own
+    match). A final key conflicts unless its entry is still ``seen``'s (absent
+    counts), the one its rebind stores, or the planned player ``confirmed``.
+    ``also`` changes the document in the same update (consent), only when nothing
+    conflicts. On any conflict nothing is written, and the conflicting keys are
+    returned: another writer's binding stands. A tab no longer bound to ``binding``
+    (the snapshot's) conflicts on every rebind and final key (on the tab's name
+    when there are none)."""
     conflicts: list[str] = []
+    finals = finals or {}
 
     def move(doc: dict[str, Any], entries: dict[str, Any]) -> dict[str, Any] | None:
         conflicts.clear()  # each try starts again from the current entries
         if not holds(doc, tab, binding):
-            conflicts.extend(k for r in rebinds for k in (r.old_key, r.new_key))
+            keys = [k for r in rebinds for k in (r.old_key, r.new_key)] + list(finals)
+            conflicts.extend(keys or [tab])
             return None
         bound = dict(entries.get(tab, {}))
         moves: list[tuple[Rebind, bool, str | None]] = []  # (rebind, source is his, how)
         for r in rebinds:
-            source, dest = bound.get(r.old_key), bound.get(r.new_key)
-            now = None if source is None else Binding(source["player_id"], source.get("how"))
+            now = _binding(bound.get(r.old_key))
+            dest = bound.get(r.new_key)
             confirmed = now == Binding(r.player_id, "confirmed")
             if now != seen.get(r.old_key) and not confirmed:
                 conflicts.append(r.old_key)
@@ -606,8 +640,17 @@ async def move_row_bindings(
                 conflicts.append(r.new_key)
             how = "confirmed" if confirmed else (r.how or hows.get(r.player_id))
             moves.append((r, now is not None and now.player_id == r.player_id, how))
+        stores = {r.new_key: Binding(r.player_id, how) for r, _, how in moves}
+        for key, player_id in finals.items():
+            now = _binding(bound.get(key))
+            allowed = [seen.get(key), Binding(player_id, "confirmed")]
+            allowed += [stores[key]] if key in stores else []
+            if now not in allowed:
+                conflicts.append(key)
         if conflicts:
             return None
+        if not rebinds and also is None:
+            return None  # checked; nothing to write
         for r, his, _ in moves:
             if his:
                 del bound[r.old_key]
@@ -616,23 +659,21 @@ async def move_row_bindings(
             if dest is None or dest.get("how") != "confirmed":
                 bound[r.new_key] = {"player_id": r.player_id, "how": how}
         entries[tab] = bound
-        return {**doc, ROWS: entries}
+        changed = {**doc, ROWS: entries}
+        return changed if also is None else also(changed)
 
-    if rebinds:
-        await _update_bindings(repo, move)
-    return tuple(conflicts)
+    await _update_bindings(repo, move)
+    return tuple(dict.fromkeys(conflicts))
+
+
+def _binding(entry: Mapping[str, Any] | None) -> Binding | None:
+    return None if entry is None else Binding(entry["player_id"], entry.get("how"))
 
 
 async def load_row_bindings(repo: Repository, tab: str) -> dict[str, str]:
     """The stored player ID for each bound row key on this tab."""
     rows = (await load_bindings(repo)).rows.get(tab, {})
     return {key: entry["player_id"] for key, entry in rows.items()}
-
-
-async def load_row_binding_entries(repo: Repository, tab: str) -> dict[str, Binding]:
-    """The stored binding (player ID and how it was bound) for each row key on this tab."""
-    rows = (await load_bindings(repo)).rows.get(tab, {})
-    return {key: Binding(entry["player_id"], entry.get("how")) for key, entry in rows.items()}
 
 
 # ---------------------------------------------------------------- salaries for the app

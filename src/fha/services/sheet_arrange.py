@@ -1,16 +1,19 @@
 """Arranging the owner's tab (plan docs/plans/tab-order.md §0.3): from one fresh
 sheet read and the caller's fresh Yahoo roster to ``plan_arrange``.
 
-``prepare_arrange`` runs roster sync's full, unticked plan on that read and hands
-the planner exactly its rows, layout and roster, its verdict (``sync=``), the
-fresh read's exact salaries and the tab's stored bindings. Arranging is off
+``prepare_arrange`` reads the bindings document once (one snapshot, §0.9) and
+matches against it without persisting anything. It runs roster sync's full,
+unticked plan on that read and hands the planner exactly its rows, layout and
+roster, its verdict (``sync=``), the fresh read's exact salaries and the
+snapshot's row bindings: the rebinds' expectations are that same snapshot. Arranging is off
 (``ARRANGE_ENABLED``) until the owner confirms no formula depends on which row a
 player is in (§0.1); every entry point checks the flag, not this module.
 
 ``write_arrange`` writes that plan in one batch under an ``arrange`` attempt,
 then reads the tab back (exact salaries; a re-plan with the rebinds applied in
 memory, by a match that persists nothing) and only then moves the rebinds'
-bindings, all or none, by a compare-and-set (§0.6).
+bindings, all or none, by a compare-and-set that also checks every final key
+(§0.6, §0.9). That update always runs, even with no rebinds.
 """
 
 from __future__ import annotations
@@ -19,17 +22,19 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
+from fha.domain.names import row_key
 from fha.domain.sheet_arrange import ArrangePlan, Binding, Rebind, plan_arrange
-from fha.domain.sheet_update import TabLayout
+from fha.domain.sheet_update import TabLayout, in_ir_block
 from fha.services.aliases import load_aliases
 from fha.services.clock import Clock
 from fha.services.free_agents import load_free_agent_salaries
 from fha.services.league_sheet import (
+    BindingsChange,
     TabReport,
-    load_row_binding_entries,
+    load_bindings,
+    match_reports,
     move_row_bindings,
     read_league_sheet,
-    tab_reports,
     unsaved_tab_reports,
 )
 from fha.services.sheet_update import (
@@ -68,9 +73,12 @@ class ArrangeUpdate:
     # How each matched player's row was bound in this match (player ID -> RowMatch.how):
     # a rebind with no stored ``how`` stores this one (plan §5, TO-3b note).
     hows: Mapping[str, str | None] = field(default_factory=dict)
-    # The tab's row bindings the plan was made with (row key -> binding): what each
-    # rebind's source must still hold when it is persisted (§0.6).
+    # The tab's row bindings the plan was made with (row key -> binding), from the one
+    # snapshot: what each rebind's source and each final key must still hold when the
+    # rebinds are persisted (§0.6, §0.9).
     bindings: Mapping[str, Binding] = field(default_factory=dict)
+    # Each matched player's final row key -> the planned player (§0.9, F2).
+    finals: Mapping[str, str] = field(default_factory=dict)
     sheet: ParsedSheet | None = None  # the read planned from; None when ``problem`` is set
     gen: int = 0  # the write generation read just before that read (G0, plan §0.9)
 
@@ -82,16 +90,21 @@ async def prepare_arrange(
 
     Contract: ``snapshot`` holds a roster the caller fetched fresh from Yahoo, never
     the cached one (the manual confirm: ``page_data(force=True)``; the automatic
-    check: the roster it just read). This function fetches no roster itself. New
-    automatic matches persist, as on every screen. A failed read
+    check: the roster it just read). This function fetches no roster itself. The
+    bindings document is read once, after the sheet, and that snapshot is used for
+    the sync verdict's matching, the planner and the rebinds' expectations (plan
+    tab-order §0.9, F2); this match persists nothing. A failed read
     (``LeagueSheetError``) or storage failure (``RepositoryError``) is raised for the
     caller to word."""
     gen = await read_generation(repo)  # G0: just before the read the plan comes from
     sheet = await read_league_sheet(repo, source, clock)  # fresh: carries salary_exact
-    reports = await tab_reports(repo, sheet, snapshot.teams, await load_aliases(repo))
+    aliases = await load_aliases(repo)
+    bound = await load_bindings(repo)  # the one snapshot
+    reports = match_reports(
+        sheet, snapshot.teams, aliases, bound.tabs, bound.rows, tab_revs=bound.tab_rev
+    )
     sync = await _sync(repo, snapshot, sheet, reports)
-    bindings = {} if sync.tab is None else await load_row_binding_entries(repo, sync.tab.name)
-    # after this match's own saves
+    bindings = {} if sync.tab is None else bound.entries(sync.tab.name)
     return replace(_arranged(sheet, sync, reports, bindings), gen=gen)
 
 
@@ -121,7 +134,14 @@ def _arranged(
         salary_exact={r.row: r.salary_exact for r in tab.rows},
     )
     hows = {m.player_id: m.how for m in report.rows if m.player_id is not None}
-    return ArrangeUpdate(sync, plan, hows=hows, bindings=bindings, sheet=sheet)
+    members = {m.player_id for m in sync.members}
+    moved = {r.player_id: r.new_key for r in plan.rebinds}
+    finals = {
+        moved.get(r.player_id, row_key(r.name, r.position)): r.player_id
+        for r in sync.rows
+        if r.name and r.player_id in members and (r.counted or in_ir_block(r.row, layout))
+    }  # the rows the planner placed: a matched player's rebind key, else his own
+    return ArrangeUpdate(sync, plan, hows=hows, bindings=bindings, finals=finals, sheet=sheet)
 
 
 # ---------------------------------------------------------------- the write
@@ -144,6 +164,7 @@ async def write_arrange(
     before_rebind: BeforeRebind | None = None,
     before_post: BeforePost | None = None,
     deadline: float | None = None,
+    also: BindingsChange | None = None,
 ) -> WriteResult:
     """Plan the arrangement from one fresh read and write it in one batch, under an
     ``arrange`` attempt record (plan tab-order §0.6), then read the tab back and
@@ -153,8 +174,10 @@ async def write_arrange(
     ``before_write`` is the caller's last word on the plan (the preview's digest,
     consent): a code refuses. ``before_rebind`` gets the verified read-back and
     is the last word before the rebinds are persisted: a code leaves them unsaved
-    and is the result's code (written, the cells verified). The entry points
-    check ``ARRANGE_ENABLED``; this function doesn't."""
+    and is the result's code (written, the cells verified). ``also`` changes the
+    bindings document in the rebinds' own update (consent), so it lands only on a
+    full success. The entry points check ``ARRANGE_ENABLED``; this function
+    doesn't."""
     try:
         update = await prepare_arrange(repo, clock, source, snapshot)
     except LeagueSheetError as e:
@@ -217,7 +240,14 @@ async def write_arrange(
             log.warning("sheet arrange: rebinds not persisted (%s)", code)
             return unsaved(code, "the tab or its binding changed during the write")
         conflicts = await move_row_bindings(
-            repo, tab.name, plan.rebinds, update.bindings, update.hows, update.sync.binding
+            repo,
+            tab.name,
+            plan.rebinds,
+            update.bindings,
+            update.hows,
+            update.sync.binding,
+            finals=update.finals,
+            also=also,
         )
         if conflicts:
             log.warning("sheet arrange: rebinds not persisted, %d key(s) changed", len(conflicts))

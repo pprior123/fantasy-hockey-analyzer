@@ -8,7 +8,7 @@ from typing import Any
 from fha.domain.sheet_arrange import Binding
 from fha.services import sheet_arrange
 from fha.services.free_agents import row_key, set_aav_override
-from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, bind_tab
+from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, TabBinding, bind_tab
 from fha.services.sheet_arrange import ARRANGE_ENABLED, prepare_arrange
 from fha.services.sheet_update import (
     ATTEMPT_SECONDS,
@@ -27,8 +27,8 @@ from fha.sources.yahoo.models import RosterEntry
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import confirm
-from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, yplayer
+from tests.unit.services.repos import confirm, stored_rows
+from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, ReadOrder, yplayer
 from tests.unit.services.test_sheet_update_service import (
     AFTER,
     AFTER_ONE,
@@ -101,9 +101,12 @@ async def test_prepare_arrange_hands_the_planner_exactly_the_sync_result(
         10: 1_000_000,
         11: 2_000_000,
     }
-    # The stored bindings with their how, the matches this read saved included.
-    assert bindings[row_key("Jake Oettinger", "G")] == Binding("3", "confirmed")
-    assert bindings[row_key("Andersen", "G")] == Binding("2", "auto:surname")
+    # The one snapshot's bindings with their how; this match saved nothing (§0.9, F2).
+    assert bindings == {row_key("Jake Oettinger", "G"): Binding("3", "confirmed")}
+    assert got.bindings == bindings
+    assert (await stored_rows(repo))["Pinecone"] == {
+        row_key("Jake Oettinger", "G"): {"player_id": "3", "how": "confirmed"}
+    }
     assert got.plan is seen["plan"]
     assert (got.problem, got.plan.refusals) == (None, ())
     moved = [(c.name, c.from_row, c.to_row) for c in got.plan.changes if c.from_row != c.to_row]
@@ -117,6 +120,28 @@ async def test_prepare_arrange_hands_the_planner_exactly_the_sync_result(
         "3": "confirmed",
         "4": "auto:exact",
         "5": "auto:exact",
+    }
+
+
+async def test_prepare_arrange_reads_the_bindings_once_and_saves_nothing() -> None:
+    """F2 probe 1 (plan tab-order §0.9): the sync verdict's matching, the planner and
+    the rebinds' expectations all come from one read of the bindings document."""
+    repo = ReadOrder()
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    await bind_tab(repo, "Maple", TWO.team_key)
+    before = await repo.get(COLLECTION, TAB_BINDINGS)
+    repo.gets.clear()
+    got = await prepare_arrange(repo, Clock(), Reads(live(SYNCED, TAB_TWO)), await snapshot())
+    assert repo.gets.count(TAB_BINDINGS) == 1
+    assert await repo.get(COLLECTION, TAB_BINDINGS) == before  # no automatic match saved
+    assert got.sync.binding == TabBinding(ONE.team_key, 1)
+    assert got.bindings == {}
+    assert got.finals == {
+        "ada knight|F": "1",
+        "frederik andersen|G": "2",  # his rebind's key
+        "jake oettinger|G": "3",
+        "cy wall|F": "5",
+        "bo stone|D": "4",
     }
 
 

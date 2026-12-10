@@ -566,7 +566,10 @@ Golden tests:
 ## 6. Name matching (salary ↔ Yahoo player)
 
 Salary rows are matched to Yahoo `player_id` **once** and the binding
-persisted. Never re-match by name on every request.
+persisted. Never re-match by name on every request. An automatic match of a
+league-sheet row is saved only while the player isn't bound at another row
+key of that tab (`docs/plans/tab-order.md` §0.9); the owner's confirms are
+unaffected.
 
 League-sheet rows are matched **only against the bound Yahoo team's roster**
 (~27 candidates), which makes surname-only entries ("Andersen") and typos

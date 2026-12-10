@@ -3191,3 +3191,30 @@ its rows change together.
 **Alternatives.** A per-row `_rev` in the old document (plan v3.3): it left a
 cleanup lag between the two documents. A tombstone per unbound tab: the same
 lag, and more state. Details: `docs/plans/tab-order.md` §0.9.
+
+## 2026-12-10 — Arrange bindings: one snapshot, every final key, once per tab (tab order TO-F2b)
+
+**What.** `prepare_arrange` reads the bindings document once and matches
+against that snapshot without saving anything; the sync verdict, the planner
+and the rebinds' expectations all use it. Persisting the rebinds always runs,
+even with no rebinds, and its one compare-and-set also checks every matched
+player's final row key: it must still hold the snapshot's entry (absent
+counts), the entry its rebind stores, or the planned player `confirmed`;
+anything else is "ordering unverified" and nothing is written. Consent is saved
+in that same update, for "Keep in order" (zero edits) and for "Tidy and keep in
+order" alike, so it lands only on a full success; `consent_unsaved` is gone.
+`tab_reports`' automatic saves bind a player at one key per tab: no key is
+saved for a player the current rows bind at another key of that tab, and when
+such a save is suppressed and the row's key holds another player, that entry is
+deleted in the same update.
+
+**Why.** Planning and the rebinds read the bindings twice, and the read-back
+couldn't see a confirm at a final key that needed no rebind (quality-mgr TO-R1
+F2). Consent saved in a second update let a confirm land between the check and
+the save (TO-S2 point 2). A page on an old stored sheet could restore a key the
+arranger moved (TO-R1 F3), and a suppressed save that left a departed player's
+entry could later prove a false drop (TO-S2 point 3).
+
+**Alternatives.** Re-reading the bindings at the persist step: it can't tell
+which entries the plan was made from. A separate consent update after a full
+success (TO-4a): the race above. Details: `docs/plans/tab-order.md` §0.9.

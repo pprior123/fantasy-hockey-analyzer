@@ -23,7 +23,6 @@ from fha.services.league_sheet import (
     bind_written_rows,
     confirm_row,
     load_bindings,
-    load_row_binding_entries,
     move_row_bindings,
     tab_reports,
 )
@@ -91,7 +90,7 @@ async def test_before_any_write_readers_take_the_legacy_rows_and_tab_rev_zero() 
     assert bindings.rows == LEGACY_ROWS
     assert bindings.binding("Pinecone") == TabBinding(ONE.team_key, 0)
     assert bindings.binding("Other") is None
-    assert (await load_row_binding_entries(repo, "Pinecone"))[OET] == Binding("3", "confirmed")
+    assert bindings.entries("Pinecone")[OET] == Binding("3", "confirmed")
     reports = await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
     assert [r.binding for r in reports] == [
         TabBinding(ONE.team_key, 0),

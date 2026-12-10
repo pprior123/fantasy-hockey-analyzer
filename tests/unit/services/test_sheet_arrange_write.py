@@ -5,7 +5,7 @@ compare-and-set, and the lost answer."""
 from dataclasses import replace
 from typing import Any
 
-from fha.domain.matcher import Aliases
+from fha.domain.matcher import NO_ALIASES, Aliases
 from fha.domain.sheet_arrange import Binding, Rebind
 from fha.services import sheet_arrange
 from fha.services.free_agents import row_key
@@ -18,14 +18,14 @@ from fha.services.league_sheet import (
     tab_reports,
     unsaved_tab_reports,
 )
-from fha.services.sheet_arrange import prepare_arrange, write_arrange
+from fha.services.sheet_arrange import write_arrange
 from fha.services.sheet_update import WRITE_ATTEMPTS
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryConflictError, RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import confirm, current_binding, stored_rows
+from tests.unit.services.repos import confirm, current_binding, put_rows, stored_rows
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO, Interleaved
 from tests.unit.services.test_sheet_arrange_service import LOST, SYNCED, attempt
 from tests.unit.services.test_sheet_update_service import (
@@ -62,9 +62,10 @@ def arranged(*players: s.Player, ir: s.Player | None = None) -> Any:
 
 
 async def planned_repo(repo: InMemoryRepository | None = None) -> InMemoryRepository:
-    """A bound repo after one plan of SYNCED: its automatic matches are saved."""
+    """A bound repo after a page showed SYNCED: its automatic matches are saved
+    (arranging itself saves none, plan tab-order §0.9)."""
     repo = repo or await bound_repo()
-    await prepare_arrange(repo, Clock(), Reads(live(SYNCED, TAB_TWO)), await snapshot())
+    await tab_reports(repo, live(SYNCED, TAB_TWO), (await snapshot()).teams, NO_ALIASES)
     return repo
 
 
@@ -343,7 +344,7 @@ async def test_a_destination_confirmed_for_the_same_player_keeps_confirmed() -> 
 
 
 async def test_rebinds_that_keep_conflicting_end_written_but_unverified(monkeypatch: Any) -> None:
-    async def conflicting(*args: Any) -> Any:
+    async def conflicting(*args: Any, **kwargs: Any) -> Any:
         raise RepositoryConflictError("league_sheet/row_bindings kept changing: gave up after 4")
 
     monkeypatch.setattr(sheet_arrange, "move_row_bindings", conflicting)
@@ -435,7 +436,7 @@ async def test_storage_failing_before_the_write_sends_nothing(monkeypatch: Any) 
 
     result, writer, _ = await arrange(live(SYNCED, TAB_TWO), before_write=failing)
     assert (result.kind, result.code) == ("unreadable", "storage_failed")
-    monkeypatch.setattr(sheet_arrange, "tab_reports", failing)
+    monkeypatch.setattr(sheet_arrange, "load_bindings", failing)
     again, _, _ = await arrange(live(SYNCED, TAB_TWO), repo=await bound_repo())
     assert (again.kind, again.code) == ("unreadable", "storage_failed")
     assert writer.writes == []
@@ -458,6 +459,31 @@ async def test_no_rebinds_write_nothing() -> None:
     before = await stored(repo)
     assert await move_row_bindings(repo, "Pinecone", [], {}, {}, binding) == ()
     assert await stored(repo) == before
+
+
+async def test_every_final_key_is_checked_and_a_changed_binding_with_none_still_conflicts() -> None:
+    """TO-F2b: a final key may hold the snapshot's entry, the entry its rebind
+    stores, or the planned player ``confirmed``; anything else conflicts. With no
+    rebinds and no final keys, a changed binding still conflicts (on the tab)."""
+    repo = await bound_repo()
+    binding = await current_binding(repo, "Pinecone")
+    auto = {"player_id": "2", "how": "auto:exact"}
+    await put_rows(repo, {"Pinecone": {OLD_KEY: auto, NEW_KEY: auto, "c|C": auto}})
+    seen = {OLD_KEY: Binding("2", "auto:exact")}
+    rebind = Rebind("2", OLD_KEY, NEW_KEY, "auto:exact")
+    finals = {NEW_KEY: "2", "c|C": "2"}  # c|C: not the snapshot's, no rebind's, not confirmed
+    conflicts = await move_row_bindings(
+        repo, "Pinecone", [rebind], seen, {}, binding, finals=finals
+    )
+    assert conflicts == ("c|C",)
+    finals = {NEW_KEY: "2"}  # NEW_KEY already holds what the rebind stores
+    assert (
+        await move_row_bindings(repo, "Pinecone", [rebind], seen, {}, binding, finals=finals) == ()
+    )
+    assert await pinecone(repo) == {NEW_KEY: auto, "c|C": auto}
+    await bind_tab(repo, "Pinecone", None)
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    assert await move_row_bindings(repo, "Pinecone", [], {}, {}, binding) == ("Pinecone",)
 
 
 def test_the_in_memory_rebinds_leave_another_players_source_alone() -> None:

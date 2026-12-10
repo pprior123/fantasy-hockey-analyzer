@@ -6,14 +6,16 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
   (the spreadsheet's hash, the tab's title and Google ``sheet_id``, the team,
   the tab's ``tab_rev``).
 - ``confirm_tidy`` ("Tidy and keep in order"): re-reads and re-plans, refuses
-  on a digest mismatch, writes through ``write_arrange``, and saves consent
-  only after a full success.
+  on a digest mismatch, writes through ``write_arrange``, and saves consent in
+  the rebinds' own update, so only on a full success.
 - ``keep_in_order`` (a tab already in order): the same re-read and digest, then
-  consent, with no Google write.
+  consent, with no Google write, in the same update that checks every final
+  key (plan tab-order §0.9, F2): no confirm can land between the two.
 - ``consent_holds`` and ``withdraw_consent``.
 
 Consent lives in the tab-bindings document beside the tab's ``tab_rev``, so it
-is saved by one compare-and-set that also checks the binding it was given for.
+is saved by one compare-and-set that also checks the binding it was given for:
+the identity's team and ``tab_rev`` are the arrange snapshot's binding.
 Rebinding another tab leaves it standing (plan tab-order §0.9).
 Every entry point but the withdrawal refuses while ``ARRANGE_ENABLED`` is False:
 turning consent off is always allowed. The spreadsheet ID itself is never
@@ -25,12 +27,19 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import Any, cast
 
 from fha.services import sheet_arrange
 from fha.services.clock import Clock
 from fha.services.documents import update_document
-from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, tab_rev
+from fha.services.league_sheet import (
+    COLLECTION,
+    TAB_BINDINGS,
+    BindingsChange,
+    holds,
+    move_row_bindings,
+    tab_rev,
+)
 from fha.services.sheet_arrange import ArrangeUpdate, prepare_arrange, write_arrange
 from fha.services.sheet_update import (
     BLOCKED,
@@ -134,14 +143,16 @@ def _stored(doc: dict[str, Any]) -> Identity | None:
     )
 
 
-def _update_identity(
-    doc: dict[str, Any], spreadsheet_id: str, update: ArrangeUpdate, snapshot: LeagueSnapshot
-) -> Identity | None:
-    """The identities of the plan's read: its tab, the owner's team, ``doc``'s binding."""
-    tab, mine = update.sync.tab, snapshot.my_team
-    if update.sheet is None or tab is None or mine is None:
+def _update_identity(spreadsheet_id: str, update: ArrangeUpdate) -> Identity | None:
+    """The identities of the plan's read: its tab and Google tab ID, and the binding
+    from the arrange's one snapshot (the sync's tab is the one bound to the owner's
+    team, so its binding is to that team)."""
+    tab, bound = update.sync.tab, update.sync.binding
+    if tab is None or tab.sheet_id is None or bound is None:
         return None
-    return _identity(doc, spreadsheet_id, update.sheet, tab.name, mine.team_key)
+    return Identity(
+        spreadsheet_hash(spreadsheet_id), tab.name, tab.sheet_id, bound.team_key, bound.tab_rev
+    )
 
 
 async def consent_holds(
@@ -155,24 +166,15 @@ async def consent_holds(
     return now is not None and _stored(doc) == now
 
 
-async def _save_consent(repo: Repository, identity: Identity, since: float) -> bool:
-    """Store consent for ``identity``, only while its binding and the tab's
-    ``tab_rev`` still hold, in the same compare-and-set. False if they no longer do."""
-    held = True
+def _with_consent(identity: Identity, since: float) -> BindingsChange:
+    """Consent for ``identity``, as a change made inside the update that checks every
+    final key (``move_row_bindings``): that update writes nothing unless the tab is
+    still bound to the snapshot's team at its ``tab_rev``, which ``identity`` carries."""
 
-    def save(doc: dict[str, Any] | None) -> dict[str, Any] | None:
-        nonlocal held
-        doc = doc or {}
-        held = (
-            doc.get("entries", {}).get(identity.tab) == identity.team_key
-            and tab_rev(doc, identity.tab) == identity.tab_rev
-        )
-        if not held:
-            return None
+    def add(doc: dict[str, Any]) -> dict[str, Any]:
         return {**doc, CONSENT: {**asdict(identity), "since": since}}
 
-    await update_document(repo, COLLECTION, TAB_BINDINGS, save)
-    return held
+    return add
 
 
 async def withdraw_consent(repo: Repository) -> bool:
@@ -206,8 +208,7 @@ async def preview_tidy(
     update = await prepare_arrange(repo, clock, source, snapshot)
     if update.problem is not None or update.plan is None:
         return TidyPreview(update, problem=update.problem, problem_code=update.problem_code)
-    doc = await _bindings_doc(repo)
-    identity = _update_identity(doc, spreadsheet_id, update, snapshot)
+    identity = _update_identity(spreadsheet_id, update)
     if identity is None:
         return TidyPreview(
             update,
@@ -215,7 +216,8 @@ async def preview_tidy(
             "sheet again (Admin).",
             problem_code="problem_identity",
         )
-    return TidyPreview(update, digest(update, identity), consent=_stored(doc) == identity)
+    stored = _stored(await _bindings_doc(repo))
+    return TidyPreview(update, digest(update, identity), consent=stored == identity)
 
 
 async def confirm_tidy(
@@ -232,16 +234,21 @@ async def confirm_tidy(
 ) -> WriteResult:
     """ "Tidy and keep in order": re-read, re-plan, and write only the plan whose
     digest is ``expected`` (the preview's), through ``write_arrange``. Consent is
-    saved only on a full success (``kind="written"``, no code), never on
-    ``ordering_unverified`` or a tab that turned out already in order."""
+    saved in the rebinds' own update (``write_arrange``'s ``also``), so only on a
+    full success (``kind="written"``, no code): never on ``ordering_unverified``, a
+    storage failure there, or a tab that turned out already in order."""
     if not enabled():
         return _disabled()
     checked: Identity | None = None
 
     async def before_write(update: ArrangeUpdate) -> str | None:
         nonlocal checked
-        identity = _update_identity(await _bindings_doc(repo), spreadsheet_id, update, snapshot)
+        identity = _update_identity(spreadsheet_id, update)
         if identity is None or digest(update, identity) != expected:
+            return "tab_changed"
+        # still bound as in the snapshot, just before the write (checked again, with
+        # every final key, in the rebinds' update)
+        if not holds(await _bindings_doc(repo), identity.tab, update.sync.binding):
             return "tab_changed"
         checked = identity
         return None
@@ -256,6 +263,10 @@ async def confirm_tidy(
         )
         return None if now is not None and now == checked else "binding_changed"
 
+    def also(doc: dict[str, Any]) -> dict[str, Any]:
+        # the rebinds' update runs only after before_write passed, so checked is set
+        return _with_consent(cast(Identity, checked), clock.now())(doc)
+
     result = await write_arrange(
         repo,
         clock,
@@ -267,22 +278,13 @@ async def confirm_tidy(
         before_rebind=before_rebind,
         before_post=before_post,
         deadline=deadline,
+        also=also,
     )
     if result.kind == "refused" and result.code == "tab_changed":
         return replace(result, message=f"Nothing was written: {CHANGED}")
-    if result.kind != "written" or result.code is not None or checked is None:
+    if result.kind != "written" or result.code is not None:
         return result
-    try:
-        saved = await _save_consent(repo, checked, clock.now())
-    except RepositoryError:
-        saved = False
-    if saved:
-        return replace(result, message=result.message + " The app will keep it in order.")
-    return replace(
-        result,
-        code="consent_unsaved",
-        message=result.message + ' "Keep in order" wasn\'t turned on: open Tidy my tab again.',
-    )
+    return replace(result, message=result.message + " The app will keep it in order.")
 
 
 async def keep_in_order(
@@ -294,7 +296,10 @@ async def keep_in_order(
     expected: str,
 ) -> WriteResult:
     """ "Keep in order" for a tab already in order: re-read and re-plan to the same
-    digest (``expected``, the preview's), then save consent. No Google write."""
+    digest (``expected``, the preview's), then save consent, no Google write, in
+    the update that checks every final key against the plan's one snapshot (plan
+    tab-order §0.9, F2). A binding changed since that snapshot (a confirm, a
+    rebind) saves nothing: ``ordering_unverified``."""
     if not enabled():
         return _disabled()
     try:
@@ -316,19 +321,27 @@ async def keep_in_order(
     if not plan.ok:
         refusal = plan.refusals[0]
         return WriteResult("refused", f"Nothing was saved: {refusal}", "refusal", refusal=refusal)
+    identity = _update_identity(spreadsheet_id, update)
+    tab = update.sync.tab
+    same = identity is not None and digest(update, identity) == expected
+    if plan.edits or plan.rebinds or identity is None or tab is None or not same:
+        return WriteResult("refused", f"Nothing was saved: {CHANGED}", "tab_changed")
     try:
-        identity = _update_identity(await _bindings_doc(repo), spreadsheet_id, update, snapshot)
-        same = identity is not None and digest(update, identity) == expected
-        if plan.edits or plan.rebinds or identity is None or not same:
-            return WriteResult("refused", f"Nothing was saved: {CHANGED}", "tab_changed")
-        saved = await _save_consent(repo, identity, clock.now())
+        conflicts = await move_row_bindings(
+            repo,
+            tab.name,
+            (),
+            update.bindings,
+            update.hows,
+            update.sync.binding,
+            finals=update.finals,
+            also=_with_consent(identity, clock.now()),
+        )
     except RepositoryError:
         return _storage_failed()
-    if not saved:
-        return WriteResult("refused", f"Nothing was saved: {CHANGED}", "tab_changed")
-    tab = update.sync.tab
-    name = tab.name if tab is not None else "Your tab"
-    return WriteResult("up_to_date", f"{name} is in order. The app will keep it in order.")
+    if conflicts:
+        return WriteResult("refused", f"Nothing was saved: {CHANGED}", "ordering_unverified")
+    return WriteResult("up_to_date", f"{tab.name} is in order. The app will keep it in order.")
 
 
 def _disabled() -> WriteResult:

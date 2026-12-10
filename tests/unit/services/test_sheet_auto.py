@@ -9,9 +9,10 @@ import httpx
 import pytest
 import respx
 
+from fha.domain.matcher import NO_ALIASES
 from fha.services import sheet_auto
 from fha.services.free_agents import row_key, set_aav_override
-from fha.services.league_sheet import bind_tab, read_league_sheet
+from fha.services.league_sheet import bind_tab, read_league_sheet, tab_reports
 from fha.services.refresh import CACHE, Cached, RefreshService, save_cached
 from fha.services.sheet_auto import (
     AUTO_LOG,
@@ -557,6 +558,26 @@ async def test_a_binding_removed_during_the_final_read_blocks_the_drop() -> None
     assert "row 10" in result.reason
     assert "Zed Nobody" not in result.reason
     assert "Zed Nobody" not in repr(await app.repo.all(AUTO_LOG))
+    assert writer.writes == []
+
+
+async def test_a_row_whose_suppressed_save_deleted_its_entry_is_an_unidentified_drop() -> None:
+    """Ada's row key holds 99 (left the roster) and Ada is bound at another key: the
+    page's save for her row is suppressed and 99's entry deleted (plan tab-order
+    §0.9, F3). When Ada then leaves the roster, her row proves nothing: refused."""
+    knight = row_key("Ada Knight", "C")
+    app = await setup(bindings={row_key("Zed Nobody", "C"): "98", knight: "99", "elsewhere|F": "1"})
+    await tab_reports(app.repo, OLD, [ONE, TWO], NO_ALIASES)
+    assert knight not in (await stored_rows(app.repo))["Pinecone"]
+    app.yahoo_now(replace(ONE, roster=ONE.roster[1:]), TWO)
+    writer = FakeLeagueSheetWriter()
+    result = await app.run(Sheet(OLD, OLD), writer)
+    assert result is not None
+    assert result.code == "unidentified_drop"
+    row = next(
+        r.row for t in OLD.tabs if t.name == "Pinecone" for r in t.rows if r.name == "Ada Knight"
+    )
+    assert f"row {row} isn't matched" in result.reason
     assert writer.writes == []
 
 

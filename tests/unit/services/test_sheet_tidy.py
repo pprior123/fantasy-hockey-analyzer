@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from fha.services import sheet_arrange
+from fha.services.free_agents import row_key
 from fha.services.league_sheet import (
     BINDING_REV,
     COLLECTION,
@@ -17,6 +18,7 @@ from fha.services.league_sheet import (
     confirm_row,
 )
 from fha.services.sheet_tidy import (
+    CHANGED,
     CONSENT,
     confirm_tidy,
     consent_holds,
@@ -29,11 +31,18 @@ from fha.services.sheet_update import WRITE_ATTEMPTS
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
+from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
 from tests.unit.services.repos import current_binding
-from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO
+from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO, Interleaved
 from tests.unit.services.test_sheet_arrange_service import SYNCED
-from tests.unit.services.test_sheet_arrange_write import ARRANGED, NEW_KEY, OLD_KEY, pinecone
+from tests.unit.services.test_sheet_arrange_write import (
+    ARRANGED,
+    NEW_KEY,
+    OLD_KEY,
+    pinecone,
+    planned_repo,
+)
 from tests.unit.services.test_sheet_update_service import Clock, Reads, bound_repo, live, snapshot
 
 SHEET = "spreadsheet-a"  # the configured LEAGUE_SHEET_ID, in these tests
@@ -234,7 +243,7 @@ async def test_another_tab_rebound_during_the_write_leaves_consent_saved() -> No
 
 
 async def test_a_recreated_tab_in_the_read_back_leaves_rebinds_and_consent_unsaved() -> None:
-    repo = await bound_repo()
+    repo = await planned_repo()
     shown = await preview(live(SYNCED, TAB_TWO), repo)
     result, _ = await confirm(
         shown.digest, live(SYNCED, TAB_TWO), recreated(live(ARRANGED, TAB_TWO)), repo=repo
@@ -271,7 +280,9 @@ async def test_a_tab_arranged_since_the_preview_saves_no_consent() -> None:
     assert await consent(repo) is None
 
 
-async def test_consent_lost_to_a_bind_after_the_write_is_reported() -> None:
+async def test_a_bind_at_the_rebinds_update_leaves_rebinds_and_consent_unsaved() -> None:
+    """Consent is saved in the rebinds' own update (TO-F2b): a rebind of the tab
+    landing just before it voids both, and the result is "ordering unverified"."""
     repo = await bound_repo()
     shown = await preview(live(SYNCED, TAB_TWO), repo)
     real = repo.put_if
@@ -279,7 +290,7 @@ async def test_consent_lost_to_a_bind_after_the_write_is_reported() -> None:
 
     async def put_if(collection: str, doc_id: str, doc: Any, version: Any) -> None:
         nonlocal armed
-        if armed and doc_id == TAB_BINDINGS and CONSENT in doc:  # consent's save
+        if armed and doc_id == TAB_BINDINGS and CONSENT in doc:  # the rebinds' update
             armed = False
             await bind_tab(repo, "Pinecone", None)
             await bind_tab(repo, "Pinecone", ONE.team_key)
@@ -289,10 +300,10 @@ async def test_consent_lost_to_a_bind_after_the_write_is_reported() -> None:
     result, writer = await confirm(
         shown.digest, live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo
     )
-    assert (result.kind, result.code) == ("written", "consent_unsaved")
-    assert result.message.endswith('"Keep in order" wasn\'t turned on: open Tidy my tab again.')
+    assert (result.kind, result.code) == ("written", "ordering_unverified")
+    assert result.message.endswith("Open Tidy my tab again.")
     assert len(writer.writes) == 1
-    assert await pinecone(repo) == {}  # persisted, then dropped by the rebind
+    assert await pinecone(repo) == {}  # dropped by the rebind; the rebinds never landed
     assert await consent(repo) is None
 
 
@@ -402,6 +413,183 @@ async def test_the_preview_gives_no_digest_without_a_plan_or_an_identity() -> No
     assert shown.problem == (
         "Your tab's binding or its Google tab ID can't be confirmed. Read the sheet again (Admin)."
     )
+
+
+# ---------------------------------------------------------------- one snapshot, every final key
+
+
+ADA_KEY = row_key("Ada Knight", "C")  # Ada's row key, the same after the arrange: no rebind
+
+
+async def interleaved(at: str) -> Interleaved:
+    repo = Interleaved(at)
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    await bind_tab(repo, "Maple", TWO.team_key)
+    return repo
+
+
+async def confirm_at_ada(repo: InMemoryRepository, player_id: str) -> None:
+    binding = await current_binding(repo, "Pinecone")
+    await confirm_row(repo, "Pinecone", ADA_KEY, player_id, binding)
+
+
+async def test_a_confirm_just_after_the_plans_one_read_is_caught_at_the_rebinds() -> None:
+    """F2 probe 1: the plan and the rebinds' expectations are one read, so a confirm
+    landing right after it is caught when the rebinds persist (TO-F2b)."""
+    repo = await interleaved("read")
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+
+    async def owner_confirms() -> None:
+        await confirm_at_ada(repo, "3")
+
+    repo.between = owner_confirms
+    result, writer = await confirm(
+        shown.digest, live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo
+    )
+    assert repo.between is None  # it ran, after the plan's read
+    assert (result.kind, result.code) == ("written", "ordering_unverified"), result.message
+    assert len(writer.writes) == 1
+    bound = await pinecone(repo)
+    assert bound == {ADA_KEY: {"player_id": "3", "how": "confirmed"}}  # it stands, alone
+    assert await consent(repo) is None
+
+
+async def test_a_rebind_just_after_the_plans_one_read_writes_nothing() -> None:
+    repo = await interleaved("read")
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+
+    async def rebinds() -> None:
+        await bind_tab(repo, "Pinecone", None)
+        await bind_tab(repo, "Pinecone", ONE.team_key)
+
+    repo.between = rebinds
+    result, writer = await confirm(shown.digest, live(SYNCED, TAB_TWO), repo=repo)
+    assert repo.between is None
+    assert (result.kind, result.code) == ("refused", "tab_changed")
+    assert writer.writes == []
+    assert await consent(repo) is None
+
+
+@pytest.mark.parametrize(("player_id", "code"), [("2", "ordering_unverified"), ("1", None)])
+async def test_a_confirm_at_a_final_key_needing_no_rebind_is_checked(
+    player_id: str, code: str | None
+) -> None:
+    """F2 probe 2: a move-only arrange has zero rebinds; during its write the owner
+    confirms Ada's unchanged key. Another player there is "ordering unverified";
+    Ada herself, the planned player, ``confirmed``, is not."""
+    repo = await bound_repo()
+    shown = await preview(live(PERMUTED, TAB_TWO), repo)
+    assert shown.update.plan.rebinds == ()
+
+    async def admin_confirm() -> None:
+        await confirm_at_ada(repo, player_id)
+
+    result, writer = await confirm(
+        shown.digest,
+        live(PERMUTED, TAB_TWO),
+        live(ARRANGED, TAB_TWO),
+        repo=repo,
+        before_post=admin_confirm,
+    )
+    assert (result.kind, result.code) == ("written", code), result.message
+    assert len(writer.writes) == 1
+    assert (await pinecone(repo))[ADA_KEY] == {"player_id": player_id, "how": "confirmed"}
+    assert (await consent(repo) is None) == (code is not None)
+
+
+async def test_storage_failing_at_the_rebinds_update_saves_no_consent() -> None:
+    repo = await bound_repo()
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+    real = repo.put_if
+
+    async def put_if(collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        if doc_id == TAB_BINDINGS and CONSENT in doc:
+            raise RepositoryError("project fha-prod refused", detail="HTTP 503")
+        await real(collection, doc_id, doc, version)
+
+    repo.put_if = put_if  # type: ignore[method-assign]
+    result, writer = await confirm(
+        shown.digest, live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo
+    )
+    assert (result.kind, result.code) == ("unknown", "unverified")
+    assert len(writer.writes) == 1
+    assert await pinecone(repo) == {}
+    assert await consent(repo) is None
+
+
+async def test_keep_in_order_checks_and_saves_consent_in_one_write() -> None:
+    repo = await bound_repo()
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+    puts: list[Any] = []
+    real = repo.put_if
+
+    async def put_if(collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        if doc_id == TAB_BINDINGS:
+            puts.append(doc)
+        await real(collection, doc_id, doc, version)
+
+    repo.put_if = put_if  # type: ignore[method-assign]
+    result = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo)
+    assert (result.kind, result.code) == ("up_to_date", None), result.message
+    [saved] = puts  # one put of the bindings: consent (the race test below pins that
+    # it is the final-key check's own update)
+    assert saved[CONSENT]["tab_rev"] == 1
+    assert saved["rows"].get("Pinecone", {}) == {}  # no automatic match saved either
+
+
+@pytest.mark.parametrize("change", ["confirm", "rebind"])
+async def test_a_change_landing_before_keep_in_orders_update_voids_the_save(change: str) -> None:
+    """The plan's one snapshot is checked inside the update that saves consent: a
+    confirm or a rebind landing just before it loses the race for consent."""
+    repo = await interleaved("write")
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+
+    async def lands() -> None:
+        if change == "confirm":
+            await confirm_at_ada(repo, "2")
+        else:
+            await bind_tab(repo, "Pinecone", None)
+            await bind_tab(repo, "Pinecone", ONE.team_key)
+
+    repo.between = lands
+    result = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo)
+    assert repo.between is None
+    assert (result.kind, result.code) == ("refused", "ordering_unverified")
+    assert result.message == f"Nothing was saved: {CHANGED}"
+    assert await consent(repo) is None
+    if change == "confirm":
+        assert await pinecone(repo) == {ADA_KEY: {"player_id": "2", "how": "confirmed"}}
+
+
+async def test_storage_failing_at_keep_in_orders_update_saves_nothing() -> None:
+    repo = await bound_repo()
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+    real = repo.put_if
+
+    async def put_if(collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        if doc_id == TAB_BINDINGS:
+            raise RepositoryError("project fha-prod refused", detail="HTTP 503")
+        await real(collection, doc_id, doc, version)
+
+    repo.put_if = put_if  # type: ignore[method-assign]
+    result = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo)
+    assert (result.kind, result.code) == ("unreadable", "storage_failed")
+    assert await consent(repo) is None
+
+
+async def test_storage_failing_while_keep_in_order_plans_saves_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = await bound_repo()
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+
+    async def failing(*args: Any) -> Any:
+        raise RepositoryError("project fha-prod refused", detail="HTTP 503")
+
+    monkeypatch.setattr(sheet_arrange, "load_bindings", failing)
+    result = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo)
+    assert (result.kind, result.code) == ("unreadable", "storage_failed")
+    assert await consent(repo) is None
 
 
 # ---------------------------------------------------------------- withdrawal

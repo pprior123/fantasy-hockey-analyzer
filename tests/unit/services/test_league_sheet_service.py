@@ -483,7 +483,9 @@ async def test_a_page_never_overwrites_an_entry_changed_since_its_read(at: str) 
     await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
     entries = await stored_rows(repo)
     assert entries["Maple"]["dee hill|F"] == {"player_id": "12", "how": "confirmed"}
-    assert entries["Maple"]["eve moss|D"] == {"player_id": "12", "how": "auto:normalized"}
+    # The page matched 12 at Eve's row too, but 12 is now bound at another key of the
+    # tab: an automatic save binds a player once per tab (plan tab-order §0.9, F3).
+    assert "eve moss|D" not in entries["Maple"]
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -512,6 +514,58 @@ async def test_a_page_never_resurrects_a_key_moved_since_its_read(stale: bool) -
     assert "dee hill|F" not in entries["Maple"]
     assert entries["Maple"]["hill dee|F"]["player_id"] == "11"
     assert entries["Pinecone"]["ada knight|F"] == {"player_id": "1", "how": "auto:exact"}
+
+
+class ReadOrder(InMemoryRepository):
+    """Records each get, so a test can see the sheet read before the bindings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gets: list[str] = []
+
+    async def get(self, collection: str, doc_id: str) -> Any:
+        self.gets.append(doc_id)
+        return await super().get(collection, doc_id)
+
+
+async def test_a_page_on_an_old_stored_sheet_cant_restore_a_key_the_arranger_moved() -> None:
+    """The arranger moved player 11 from Dee Hill's key K to K'; a page still on the
+    stored sheet from before (row at K) reads the sheet first and the bindings last,
+    matches 11 at K, and saves nothing: 11 is bound at K' (plan tab-order §0.9, F3)."""
+    repo = ReadOrder()
+    await read_league_sheet(repo, FakeLeagueSheet(sheet()), Clock())  # the old sheet
+    await bind_tab(repo, "Maple", TWO.team_key)
+    await put_rows(repo, {"Maple": {"hill dee|F": {"player_id": "11", "how": "auto:exact"}}})
+    repo.gets.clear()
+    stored = await load_league_sheet(repo)
+    assert stored is not None
+    [_, report] = await tab_reports(repo, stored[0], [ONE, TWO], NO_ALIASES)
+    assert repo.gets[0] == LATEST  # the sheet first
+    assert TAB_BINDINGS in repo.gets[1:]  # the bindings last
+    assert report.rows[0].player_id == "11"  # still matched on every page
+    assert (await stored_rows(repo))["Maple"] == {
+        "hill dee|F": {"player_id": "11", "how": "auto:exact"},
+        "eve moss|D": {"player_id": "12", "how": "auto:normalized"},
+    }
+
+
+async def test_a_suppressed_save_deletes_the_entry_naming_another_player() -> None:
+    """K holds 999 (left the roster) and the page matches K's row to 11, already
+    bound at K': nothing is saved for 11, and K's entry goes in the same update,
+    so it can't later prove the row a drop of 999. A confirm still binds 11 at K."""
+    repo = InMemoryRepository()
+    await bind_tab(repo, "Maple", TWO.team_key)
+    held = {"player_id": "11", "how": "confirmed"}
+    await put_rows(
+        repo,
+        {"Maple": {"dee hill|F": {"player_id": "999", "how": "confirmed"}, "hill dee|F": held}},
+    )
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    maple = (await stored_rows(repo))["Maple"]
+    assert "dee hill|F" not in maple
+    assert maple["hill dee|F"] == held
+    await confirm(repo, "Maple", "dee hill|F", "11")  # explicit confirms are unaffected
+    assert (await stored_rows(repo))["Maple"]["dee hill|F"] == held
 
 
 async def test_binding_a_tab_meanwhile_is_kept_and_a_taken_team_is_refused_on_fresh_entries() -> (

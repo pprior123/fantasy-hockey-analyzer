@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **draft v3**, 2026-12-10, redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); triage in §4. Waiting for the owner's answer on incoming references (§3) and quality-mgr's full review (TO-P3). The owner needs no review of plans.
+Status: **draft v3.1**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. Triage in §4. TO-1 (dormant) is cleared to start; the rest waits for TO-P4. Enabling waits for the owner's answer (§3). The owner needs no review of plans.
 
 ## The request
 
@@ -58,10 +58,13 @@ that's not needed anymore".
 1. **Mechanism: rewrite the four cells as values.** No row is inserted, deleted or moved as a whole. Column A and
    every other cell are never read or written. This is SPEC §4a's contract.
    - The owner's answer (2026-12-10): his player rows hold "just the four" cells.
-   - **Prerequisite for turning arranging on (TO-P2 F1, TO-S1 point 1):** the owner confirms that no formula in the
-     sheet points at a single player cell on his tab. PAYROLL's SUM over the range and the summary's CAP and
-     PAYROLL references are fine. Until he answers, TO-1 can be built, but the entry points aren't enabled
-     (§2 phase 4 waits).
+   - **Prerequisite for turning arranging on (TO-P2 F1, TO-S1 point 1, TO-P3 F1):** the owner confirms that no
+     formula in the sheet depends on **which row** a player is in on his tab. That covers a single player's cell, a
+     SUM over some specific player rows, and a positional lookup (INDEX/OFFSET/VLOOKUP into his rows). PAYROLL's SUM
+     over the whole range and the summary's CAP and PAYROLL references are fine.
+   - **Enforced in code:** the module constant `ARRANGE_ENABLED = False`. Every entry point checks it server-side:
+     the Tidy preview and confirm, the zero-edit consent, and the automatic arrange step. While it is False they
+     refuse ("ordering isn't enabled yet"). TO-6 sets it True only after the owner's yes, recorded in DECISIONS.
 2. **A separate pure planner, `plan_arrange(rows, layout, roster, bindings) -> ArrangePlan`.** `plan_update`, its
    refusals and its tests are untouched. `ArrangePlan` has `changes`, `edits`, `refusals`, `rebinds` and `kind =
    "arrange"`. Its changes are `move` (a player's four cells change row) and `tidy` (a row's text is rewritten,
@@ -69,6 +72,12 @@ that's not needed anymore".
 3. **Preconditions** (all from **one fresh read**; otherwise there's no plan, only the reason, shown on the page):
    - **In sync:** `plan_update` on the same read and roster has no changes and no refusals. If it has changes:
      "Update your tab first", with a link. If it has refusals, the sync page shows them.
+     - **Who checks it (TO-P3 F7):** a service step, `prepare_arrange`, reads the sheet once and fetches the Yahoo
+       roster fresh (as the manual sync confirm does). It runs the full, unticked `plan_update` (with its payroll,
+       cap and slot arguments), then calls `plan_arrange` with exactly those rows and that roster. The pure planner
+       receives the sync result's verdict.
+     - **The message order:** "row N needs a match" comes before "update your tab first". Today an unmatched row is
+       a sync drop, so a typo would otherwise look like a roster change.
    - **Every named row in the counted range and the IR block is matched, each to a distinct player.**
      - An unmatched or review row gives "Row N needs a match: confirm it in Admin" (TO-S1 point 2), never "update
        first": a sync could turn a typo into a drop plus an add.
@@ -82,6 +91,8 @@ that's not needed anymore".
    - **The final keys:** every final named row's `row_key` (name + position group) is distinct. Each one is either
      unbound, or bound to that same player. A key stored for a different player refuses: "row N would read as
      <stored player>". (TO-P2 F5.)
+   - **Every matched player gets exactly one output row with a usable name:** `sheet_name(member)` non-empty and a
+     non-empty normalized name. A missing Yahoo name refuses: "<player id>'s name is missing from Yahoo" (TO-P3 F5).
 4. **What arranging does:**
    - **Tidy:** each matched row's name, position and team are rewritten as the app writes them: `sheet_name(member)`,
      `member.position`, `member.team`. The salary is never changed.
@@ -98,10 +109,16 @@ that's not needed anymore".
      part of the plan and covered by the digest.
    - An arranged tab plans no edits (idempotent).
 5. **Consent: "Keep my tab in order", per tab binding** (TO-P2 F6/F7, TO-S1 point 2).
-   - Stored as `{tab title, sheet_id (Google's tab ID), team_key, since}` in the league-sheet storage, beside the
-     tab bindings.
-   - It is valid only while the owner's tab binding has the same title and team **and** the fresh read's tab has
-     the same `sheet_id`. A tab recreated with the same title doesn't inherit it. `bind_tab` clears it.
+   - Stored as `{spreadsheet, tab title, sheet_id (Google's tab ID), team_key, binding_rev, since}` in the
+     league-sheet storage, beside the tab bindings (TO-P3 F3).
+     - `spreadsheet` is a SHA-256 of the spreadsheet ID (`LEAGUE_SHEET_ID`), so the ID itself is never stored
+       twice.
+     - `binding_rev` is a counter in the tab-bindings document that `bind_tab` increments on every bind and unbind.
+   - It is valid only while all of these still hold at the time of use: the configured spreadsheet's hash, the
+     owner's binding's title, team and `binding_rev`, and the fresh read's `sheet_id`.
+     - A recreated tab, a different spreadsheet, or an unbind and rebind of the same team voids it.
+     - The signed preview covers the same identities, so an old confirm can't restore consent after the binding
+       changed.
    - **Turned on only by a signed confirm on the Tidy page:**
      - with edits: "Tidy and keep in order" writes them, and consent is saved after the verified write;
      - with none: "Keep in order" saves consent with no Google write, after re-reading and re-planning to the same
@@ -112,17 +129,35 @@ that's not needed anymore".
 6. **Manual path: Admin → "Tidy my tab"** (`/admin/sheet/tidy`).
    - **The preview:** a fresh read, the preconditions (or their reasons), the changes (moves and tidies), the
      pinned lines, and the cells.
-   - **The confirm** goes through the existing pipeline: signed digest (it covers `kind`, `rebinds` and the tab's
-     `sheet_id`), attempt record, guard, protections, one `batchUpdate`, read-back.
+   - **The confirm** goes through the existing pipeline: signed digest (it covers `kind`, `rebinds`, the
+     spreadsheet hash, `sheet_id` and `binding_rev`), attempt record, guard, protections, one `batchUpdate`,
+     read-back.
+     - **Attempts (TO-P3 F2):** an attempt record gains `kind` (`sync` or `arrange`).
+       - The Tidy confirm (and the automatic arrange) refuses while **any** attempt is unresolved.
+       - The manual sync confirm refuses while an **arrange** attempt is unresolved ("an ordering write isn't
+         confirmed yet"). It keeps today's warn-and-allow for unresolved sync attempts.
+       - The last callback before sending re-checks this, excluding the attempt just recorded for this batch.
      - **Read-back:** a fresh parse; every edited cell holds its new value; PAYROLL is unchanged; and re-planning
        the arrange **with the approved rebinds in memory** gives no changes and no refusals (TO-S1 point 3).
-     - Rebinds are persisted only after that check passes, and only while the binding is still current.
+       - Salaries are checked against the fresh `salary_exact`, not the rounded `row_values` (TO-P3 F4).
+       - The re-plan uses a matching pass that **does not persist** (no `tab_reports` auto-binding).
+     - **Persisting the rebinds (TO-P3 F4):** a compare-and-set.
+       - For each rebind, the destination key must be unbound, or bound to the same player, **as of now**, and the
+         source binding must be unchanged.
+       - If another binding came in meanwhile (an Admin confirm during the write), nothing is overwritten: the
+         result is "written, ordering unverified", and the owner's confirm stands.
+       - Rebinds are persisted only after the read-back passes, and only while consent's identities still hold.
      - **Lost answer:** check the fresh cell values directly, with no matching and no binding writes (TO-S1
        point 3). `_landed` gets a value-only variant for both kinds.
+       - **All new cells present:** go on to the read-back above, then the compare-and-set.
+       - **Old, mixed or unknown:** no rebind is persisted. The tests cover each case.
 7. **Automatic path** (TO-S1 point 4):
-   - **With consent:** the stored-sheet fast path no longer ends the check when sync has no changes. An arranged
-     stored sheet still ends it, since its order is visible in the stored values. An unarranged one goes on to a
-     fresh read.
+   - **With consent (TO-P3 F6):** every automatic check that the stored sheet would otherwise end goes on to a
+     fresh read. There's no cached arranged shortcut: the stored rows lack `salary_exact`, and a player's Yahoo
+     team or position can change while the order stays put.
+     - On the fresh read, sync refusals are checked before the no-change branch: a refusal is logged, as today, and
+       no arrange is tried.
+     - The cost is one Google read per Yahoo fetch while the switch is on.
    - **One batch per check.**
      - Sync goes first, unchanged. If it writes or refuses, that's the check.
      - Only when sync has nothing to write does it plan the arrange, from the fresh read. It writes if the plan is
@@ -203,32 +238,46 @@ planner boundary (TO-P2 F8).
      - `guard` passes.
    - mutmut on the new module and any `domain` module touched (`rm -rf mutants` first). Treat every status other
      than `killed` as a survivor and hand-check it.
-3. **TO-3: the manual Tidy page and consent.**
-   - The route, template, preview and confirm, with `kind` in the digest.
-   - The read-back with in-memory rebinds, then persisting them.
-   - The value-only lost-answer check.
-   - Consent storage and validity (§0.5), the zero-edit "Keep in order", the Admin switch (off), `bind_tab`
-     clearing it.
+3. **TO-3: the write plumbing, with arranging disabled (TO-P3 F7).**
+   - The attempt `kind` and the cross-kind refusals (§0.6).
+   - The value-only `_landed` variant.
+   - The non-persisting matching pass for read-backs.
+   - The read-back with in-memory rebinds and exact salaries.
+   - The rebinds compare-and-set.
+   - `prepare_arrange` (§0.3).
+
+   There's no route or consent yet, and `ARRANGE_ENABLED` stays False. Tests:
+   - a manual sync is refused while an arrange attempt is unresolved, and still warned for a sync attempt;
+   - a lost reply: all new, old, mixed or unknown cells (rebinds persisted only for all new);
+   - a conflicting Admin confirm during the write is preserved, giving "ordering unverified";
+   - exact-salary verification;
+   - a matched player with no Yahoo name refuses.
+4. **TO-4: the manual Tidy page and consent.**
+   - The route, template, preview and confirm.
+   - The digest with `kind`, rebinds and the identities.
+   - Consent storage and validity (§0.5), `binding_rev` in `bind_tab`, and the zero-edit "Keep in order".
+   - The Admin switch (off) and link.
+   - Every entry point checks `ARRANGE_ENABLED` (tests patch it True).
    - Tests:
      - a permute-only confirm writes;
      - a change between preview and confirm is refused;
-     - a lost reply leaves bindings untouched;
-     - a rebind during the write;
-     - a recreated tab (new `sheet_id`) has no consent;
-     - zero-edit consent.
-4. **TO-4: the automatic path.** §0.7: the fast path with consent, one batch per check, the re-checks, the log and
-   banner.
+     - a recreated tab, another spreadsheet, or an unbind and rebind voids consent, including an old zero-edit
+       confirm;
+     - with `ARRANGE_ENABLED` False, every entry point refuses.
+5. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
+   attempts, the flag), the log and banner.
    - Tests:
      - the switch off is unchanged;
      - with it on: sync first, then arrange at the next check;
      - a refusal is logged;
      - consent withdrawn mid-check;
-     - an unresolved attempt blocks.
-   - The Admin "Tidy my tab" link is enabled only once the owner has answered §3.
-5. **TO-5: docs.**
+     - an unresolved attempt blocks;
+     - a sorted stored tab whose player changed NHL team still re-reads and tidies.
+6. **TO-6: docs and enabling.**
    - SPEC §4a: "Arranging my tab" and the automatic path.
    - DECISIONS: a new dated entry with §0, §1 and the trade-off.
    - The plan's notes.
+   - `ARRANGE_ENABLED = True` only if the owner has answered §3 with no.
 
 Gates in every phase, run by developer before the commit. Quiet output: log to a file and print the summary and
 failures only.
@@ -244,9 +293,10 @@ After the merge, the owner opens Admin → Tidy my tab, checks the preview and c
 
 ## 3. Open questions
 
-- **For the owner (blocks enabling the entry points, not building):** does any formula anywhere in the league sheet
-  (another tab, the summary) point at a single player's cell on your tab, rather than your PAYROLL total? Asked
-  2026-12-10.
+- **For the owner (blocks enabling, TO-6, not building):** does any formula anywhere in the league sheet (another
+  tab, the summary) depend on which row a player is in on your tab? That covers a single player's cell, a total
+  over some specific rows, or a lookup into your rows. Your PAYROLL total over the whole range is fine. Asked
+  2026-12-10, widened after TO-P3 F1.
 
 ## 4. Review triage
 
@@ -291,6 +341,22 @@ them:
 3. Rebinds are verified with the approved mappings and persisted after; the lost-answer check reads values only:
    §0.6.
 4. The automatic fast path with consent, the lag trade-off, actionable refusals: §0.7.
+
+### TO-P3 (v3, quality-mgr, 2026-12-10, at `d9fdd03`): not ready, 7 findings (5 High, 2 Medium)
+
+team-lead checked each against the code (`writer.py:105, 163`, `routes/sheet_update.py:107-110, 162-171`,
+`services/sheet_update.py:258`, `league_sheet.py:371, 383`, `domain/sheet_update.py:142, 150-155, 175`,
+`sheet_auto.py:324-325`). All are accepted:
+
+| # | Severity | Finding | Resolution (v3.1) |
+|---|---|---|---|
+| F1 | High | Ask about fixed subsets and lookups too; enforce the answer on the server-side entry points. | §0.1: the widened question, and `ARRANGE_ENABLED` checked at every entry point; TO-6 enables it. |
+| F2 | High | Unresolved attempts aren't enforced across kinds; manual sync sends with no guard. | §0.6: an attempt `kind`; Tidy refuses on any unresolved attempt, and manual sync refuses on an unresolved arrange one. |
+| F3 | High | Consent must cover the spreadsheet and the binding generation. | §0.5: the spreadsheet hash and `binding_rev`, in consent and in the digest. |
+| F4 | High | Persisting rebinds can overwrite a concurrent confirm; lost-answer outcomes; exact salaries in verification. | §0.6: compare-and-set, "ordering unverified" on a conflict, rebinds only when all new cells are present, `salary_exact` in the read-back. |
+| F5 | High | An empty Yahoo name could make a player row nameless. | §0.3: a usable name is required for every matched player. |
+| F6 | Medium | A sorted stored tab can't prove it's tidy. | §0.7: with consent, always a fresh read; refusals are checked before no-change. |
+| F7 | Medium | Who owns the sync precondition; split TO-3. | §0.3: `prepare_arrange`. §2: the plumbing (TO-3) is split from the route and consent (TO-4). |
 
 ## 5. Implementation notes
 

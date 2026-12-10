@@ -648,6 +648,10 @@ team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sh
     right; TO-R2 may say whether to allow the planned player under any `how`.
   - The live-path test `test_a_page_never_overwrites_an_entry_changed_since_its_read` now asserts the suppressed key
     is absent (the once-per-tab rule).
+- **TO-F3 (done, `82c9ec3`), accepted by team-lead:** `_landed(..., *, exact=False)` and `_write_and_verify(...,
+  exact=False)`; only the arrange's `send` sets `exact=True`, so a salary off by cents is `unknown`/`lost_answer`/
+  `applied="maybe"` for an arrange and unchanged for a roster sync. `_arranged_wrong` keeps its own exact check and
+  wording. The property asserts each named row's position and team cells (F8).
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

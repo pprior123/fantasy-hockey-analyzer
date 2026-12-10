@@ -406,33 +406,9 @@ async def write_update(
     if not plan.ok:
         refusal = plan.refusals[0]
         return WriteResult("refused", f"Nothing was written: {refusal}", "refusal", refusal=refusal)
-    open_tabs = _unprotected(sheet, tab.name)
-    if open_tabs is None:
-        return WriteResult(
-            "refused",
-            "Nothing was written: the sheet's protections couldn't be checked.",
-            "protections_unknown",
-        )
-    if open_tabs:
-        names = ", ".join(open_tabs[:4]) + (" …" if len(open_tabs) > 4 else "")
-        return WriteResult(
-            "refused",
-            f"Nothing was written: the app can still edit {len(open_tabs)} other tab(s) "
-            f"({names}). Protect them first (Data → Protect sheets and ranges).",
-            "others_unprotected",
-        )
-    if tab.name not in (sheet.editable_tabs or ()):
-        return WriteResult(
-            "refused",
-            f"Nothing was written: {tab.name} is protected against the app. Add the app's "
-            f"service account to its protection (Data → Protect sheets and ranges → {tab.name}).",
-            "own_tab_locked",
-        )
-    try:
-        guard(plan.edits, update.rows, update.layout)
-    except GuardError as e:  # a bug: the plan left its own allowed cells
-        log.error("sheet update refused by the guard: %s", e)
-        return WriteResult("refused", f"Nothing was written: {e}.", "guard")
+    blocked_write = _cleared(sheet, tab, plan.edits, update.rows, update.layout)
+    if blocked_write is not None:
+        return blocked_write
     if before_write is not None:
         try:
             code = await before_write(update, await load_row_bindings(repo, tab.name))
@@ -440,21 +416,56 @@ async def write_update(
             return _storage_failed()
         if code is not None:
             return WriteResult("refused", "Nothing was written: the automatic check refused.", code)
-    if journal is None:
+    rows, layout = update.rows, update.layout
+
+    async def settle(after: ParsedSheet | None) -> WriteResult:
+        log.info(
+            "sheet update written to %s: %s",
+            tab.name,
+            "; ".join(f"{c.action} {c.name}" for c in plan.changes),
+        )
+        # Google has the change now: from here on, say so whatever fails
+        await bind_written_rows(repo, tab.name, _added_keys(plan, rows, layout))
+        result = await _read_back(repo, clock, source, snapshot, plan, len(plan.edits), after)
+        if result.kind == "written":
+            result = replace(result, changes=tuple(f"{c.action} {c.name}" for c in plan.changes))
+        return result
+
+    async def send(check: BeforePost | None, on_send: Callable[[], None] | None) -> WriteResult:
         return await _write_and_verify(
             repo,
             clock,
             source,
             writer,
-            snapshot,
             tab,
-            plan,
-            update.rows,
-            update.layout,
+            plan.edits,
+            settle,
             deadline=deadline,
-            before_post=before_post,
+            before_post=check,
+            on_send=on_send,
         )
 
+    if journal is None:
+        return await send(before_post, None)
+    return await journaled_write(journal, clock, len(plan.edits), before_post, send)
+
+
+Send = Callable[[BeforePost | None, Callable[[], None] | None], Awaitable[WriteResult]]
+# After the write landed: check it and say so. Gets the sheet already read after the
+# write (a lost answer's check), or None to read it.
+Settle = Callable[[ParsedSheet | None], Awaitable[WriteResult]]
+
+
+async def journaled_write(
+    journal: WriteJournal,
+    clock: Clock,
+    cells: int,
+    before_post: BeforePost | None,
+    send: Send,
+) -> WriteResult:
+    """Send under an attempt record: refused while an unresolved attempt blocks this
+    kind (checked again in the last callback before sending, this attempt excluded);
+    the record is cleared unless the outcome is unknown after sending."""
     try:
         blocked = await journal.blocker(clock.now())
     except RepositoryError:
@@ -482,25 +493,12 @@ async def write_update(
 
     try:
         try:
-            await journal.record(attempt_id, clock.now(), len(plan.edits))
+            await journal.record(attempt_id, clock.now(), cells)
         except RepositoryError:
             result = _storage_failed()
         else:
             recorded = True
-            result = await _write_and_verify(
-                repo,
-                clock,
-                source,
-                writer,
-                snapshot,
-                tab,
-                plan,
-                update.rows,
-                update.layout,
-                deadline=deadline,
-                before_post=last_check,
-                on_send=posting,
-            )
+            result = await send(last_check, posting)
     finally:
         if not post_started or (result is not None and result.kind != "unknown"):
             cleared = await journal.clear(attempt_id)
@@ -509,6 +507,46 @@ async def write_update(
         attempt_id=attempt_id if recorded or not cleared else None,
         attempt_cleanup_failed=not cleared,
     )
+
+
+def _cleared(
+    sheet: ParsedSheet,
+    tab: ParsedTab,
+    edits: Sequence[CellEdit],
+    rows: Sequence[TabRow],
+    layout: TabLayout,
+) -> WriteResult | None:
+    """Why the app may not write ``edits`` to ``tab`` now (every other tab must be
+    protected against it, its own open to it, every edit in the allowed cells), or
+    None."""
+    open_tabs = _unprotected(sheet, tab.name)
+    if open_tabs is None:
+        return WriteResult(
+            "refused",
+            "Nothing was written: the sheet's protections couldn't be checked.",
+            "protections_unknown",
+        )
+    if open_tabs:
+        names = ", ".join(open_tabs[:4]) + (" …" if len(open_tabs) > 4 else "")
+        return WriteResult(
+            "refused",
+            f"Nothing was written: the app can still edit {len(open_tabs)} other tab(s) "
+            f"({names}). Protect them first (Data → Protect sheets and ranges).",
+            "others_unprotected",
+        )
+    if tab.name not in (sheet.editable_tabs or ()):
+        return WriteResult(
+            "refused",
+            f"Nothing was written: {tab.name} is protected against the app. Add the app's "
+            f"service account to its protection (Data → Protect sheets and ranges → {tab.name}).",
+            "own_tab_locked",
+        )
+    try:
+        guard(edits, rows, layout)
+    except GuardError as e:  # a bug: the plan left its own allowed cells
+        log.error("sheet update refused by the guard: %s", e)
+        return WriteResult("refused", f"Nothing was written: {e}.", "guard")
+    return None
 
 
 def _storage_failed() -> WriteResult:
@@ -522,23 +560,23 @@ async def _write_and_verify(
     clock: Clock,
     source: LeagueSheetSource,
     writer: LeagueSheetWriter,
-    snapshot: LeagueSnapshot,
     tab: ParsedTab,
-    plan: UpdatePlan,
-    rows: Sequence[TabRow],
-    layout: TabLayout,
+    edits: Sequence[CellEdit],
+    settle: Settle,
     *,
     deadline: float | None = None,
     before_post: BeforePost | None = None,
     on_send: Callable[[], None] | None = None,
 ) -> WriteResult:
+    """Send ``edits`` (one batch); after a lost answer, check the cell values alone
+    (``_landed``) and go on only if every new cell is there. Then ``settle``."""
     lost: UncertainWriteError | None = None
     try:
         if deadline is None and before_post is None and on_send is None:
-            await writer.write(tab, plan.edits)
+            await writer.write(tab, edits)
         else:
             await writer.write(
-                tab, plan.edits, deadline=deadline, before_post=before_post, on_send=on_send
+                tab, edits, deadline=deadline, before_post=before_post, on_send=on_send
             )
     except UncertainWriteError as e:  # Google may have applied it: look before saying
         lost = e
@@ -547,7 +585,7 @@ async def _write_and_verify(
             "rejected",
             f"The write failed and nothing was changed ({e}).",
             "google_refused",
-            attempted=len(plan.edits),
+            attempted=len(edits),
         )
     except NotSentError as e:
         if e.code == "storage_failed":
@@ -560,14 +598,14 @@ async def _write_and_verify(
         return WriteResult(
             "rejected", f"The write failed and nothing was changed ({e}).", "not_sent"
         )
-    written = len(plan.edits)
+    written = len(edits)
     try:
         after: ParsedSheet | None = None
         if lost is not None:
             log.warning("sheet update: %s; checking the tab", lost)
             try:
                 after = await read_league_sheet(repo, source, clock)
-                landed = _landed(after, tab, plan.edits)
+                landed = _landed(after, tab, edits)
             except LeagueSheetError as e:
                 return WriteResult(
                     "unknown",
@@ -606,16 +644,7 @@ async def _write_and_verify(
                     attempted=written,
                     applied="maybe",
                 )
-        log.info(
-            "sheet update written to %s: %s",
-            tab.name,
-            "; ".join(f"{c.action} {c.name}" for c in plan.changes),
-        )
-        # Google has the change now: from here on, say so whatever fails
-        await bind_written_rows(repo, tab.name, _added_keys(plan, rows, layout))
-        result = await _read_back(repo, clock, source, snapshot, plan, written, after)
-        if result.kind == "written":
-            result = replace(result, changes=tuple(f"{c.action} {c.name}" for c in plan.changes))
+        result = await settle(after)
         if lost is not None:
             lead = "Google's answer was lost, but the write went through. "
             return replace(result, message=lead + result.message)

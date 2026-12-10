@@ -12,7 +12,8 @@
   differs from the sum of its matched counted rows.
 
 The two bindings documents have competing writers (a page's automatic
-matches, the owner's confirms, the writer's own rows): each writer changes
+matches, the owner's confirms, the writer's own rows, the arranger's
+rebinds): each writer changes
 only its own keys of the current entries, by a compare-and-set
 (``update_document``; DECISIONS 2026-12-10), so none erases another's.
 """
@@ -25,7 +26,7 @@ from typing import Any
 
 from fha.domain.matcher import Aliases, MatchResult, Query, Scope, Scored, Status, match
 from fha.domain.names import canonical_team
-from fha.domain.sheet_arrange import Binding
+from fha.domain.sheet_arrange import Binding, Rebind
 from fha.services.clock import Clock
 from fha.services.documents import update_document
 from fha.services.free_agents import auto_how, candidates, row_key
@@ -361,19 +362,15 @@ async def tab_reports(
     move by the arranger) stands, and the next report re-matches that row."""
     tab_bindings = await load_tab_bindings(repo)
     row_bindings = await _entries(repo, ROW_BINDINGS)
-    by_key = {t.team_key: t for t in teams}
-    reports = []
+    reports = match_reports(sheet, teams, aliases, tab_bindings, row_bindings)
     # (tab, row key) -> (the snapshot's entry, the new one)
     new: dict[tuple[str, str], tuple[Any, dict[str, Any]]] = {}
-    for tab in sheet.tabs:
-        team = by_key.get(tab_bindings.get(tab.name, ""))
-        bound = row_bindings.get(tab.name, {})
-        report = match_tab(tab, team, aliases, bound, sheet.cap)
+    for report in reports:
+        bound = row_bindings.get(report.tab.name, {})
         for m in report.rows:
             seen = bound.get(m.key)
             if m.player_id is not None and (seen or {}).get("player_id") != m.player_id:
-                new[(tab.name, m.key)] = (seen, {"player_id": m.player_id, "how": m.how})
-        reports.append(report)
+                new[(report.tab.name, m.key)] = (seen, {"player_id": m.player_id, "how": m.how})
 
     def save(rows: dict[str, Any]) -> dict[str, Any] | None:
         kept = {k: e for k, (seen, e) in new.items() if rows.get(k[0], {}).get(k[1]) == seen}
@@ -384,6 +381,44 @@ async def tab_reports(
     if new:
         await _update_entries(repo, ROW_BINDINGS, save)
     return reports
+
+
+async def unsaved_tab_reports(
+    repo: Repository,
+    sheet: ParsedSheet,
+    teams: Sequence[Team],
+    aliases: Aliases,
+    *,
+    tab: str,
+    rows: Mapping[str, Binding],
+) -> list[TabReport]:
+    """Every tab's report as ``tab_reports`` makes it, persisting nothing: ``tab``'s
+    stored row bindings are replaced, in memory only, by ``rows`` (the arrange
+    read-back's bindings with its rebinds applied; plan tab-order §0.6)."""
+    row_bindings = await _entries(repo, ROW_BINDINGS)
+    row_bindings[tab] = {k: {"player_id": b.player_id, "how": b.how} for k, b in rows.items()}
+    return match_reports(sheet, teams, aliases, await load_tab_bindings(repo), row_bindings)
+
+
+def match_reports(
+    sheet: ParsedSheet,
+    teams: Sequence[Team],
+    aliases: Aliases,
+    tab_bindings: Mapping[str, str],
+    row_bindings: Mapping[str, Mapping[str, Mapping[str, Any]]],
+) -> list[TabReport]:
+    """Every tab's report against these bindings (pure; nothing is saved)."""
+    by_key = {t.team_key: t for t in teams}
+    return [
+        match_tab(
+            tab,
+            by_key.get(tab_bindings.get(tab.name, "")),
+            aliases,
+            row_bindings.get(tab.name, {}),
+            sheet.cap,
+        )
+        for tab in sheet.tabs
+    ]
 
 
 async def confirm_row(repo: Repository, tab: str, key: str, player_id: str) -> None:
@@ -411,6 +446,55 @@ async def bind_written_rows(repo: Repository, tab: str, rows: Mapping[str, str])
         return entries
 
     await _update_entries(repo, ROW_BINDINGS, bind)
+
+
+async def move_row_bindings(
+    repo: Repository,
+    tab: str,
+    rebinds: Sequence[Rebind],
+    seen: Mapping[str, Binding],
+    hows: Mapping[str, str | None],
+) -> tuple[str, ...]:
+    """Move each rebind's binding from its old row key to its new one, all or none
+    (plan tab-order §0.6), by one compare-and-set on the current entries.
+
+    A rebind conflicts unless its destination key is unbound or bound to the same
+    player, and its source key still holds ``seen``'s entry (the bindings the plan
+    was made with; absent counts). A source the owner confirmed for the same player
+    meanwhile is no conflict: the moved binding carries ``confirmed``. A rebind with
+    no ``how`` stores ``hows``' (the plan's own match). On any conflict nothing is
+    written, and the conflicting keys are returned: another writer's binding stands."""
+    conflicts: list[str] = []
+
+    def move(entries: dict[str, Any]) -> dict[str, Any] | None:
+        conflicts.clear()  # each try starts again from the current entries
+        bound = dict(entries.get(tab, {}))
+        moves: list[tuple[Rebind, bool, str | None]] = []  # (rebind, source is his, how)
+        for r in rebinds:
+            source, dest = bound.get(r.old_key), bound.get(r.new_key)
+            now = None if source is None else Binding(source["player_id"], source.get("how"))
+            confirmed = now == Binding(r.player_id, "confirmed")
+            if now != seen.get(r.old_key) and not confirmed:
+                conflicts.append(r.old_key)
+            if dest is not None and dest["player_id"] != r.player_id:
+                conflicts.append(r.new_key)
+            how = "confirmed" if confirmed else (r.how or hows.get(r.player_id))
+            moves.append((r, now is not None and now.player_id == r.player_id, how))
+        if conflicts:
+            return None
+        for r, his, _ in moves:
+            if his:
+                del bound[r.old_key]
+        for r, _, how in moves:
+            dest = bound.get(r.new_key)
+            if dest is None or dest.get("how") != "confirmed":
+                bound[r.new_key] = {"player_id": r.player_id, "how": how}
+        entries[tab] = bound
+        return entries
+
+    if rebinds:
+        await _update_entries(repo, ROW_BINDINGS, move)
+    return tuple(conflicts)
 
 
 async def load_row_bindings(repo: Repository, tab: str) -> dict[str, str]:

@@ -128,28 +128,48 @@
   {% for r in reports %}
   <details{% if r.has_discrepancies %} open{% endif %}>
     <summary><strong>{{ r.tab.name }}</strong> → {{ team_names.get(r.team_key, r.team_key) }}
-      {% if r.has_discrepancies %}<span class="badge">needs a look</span>{% else %}<span class="good">matches</span>{% endif %}</summary>
+      {% set hidden = hidden_note(r) %}{% if hidden %}<span class="badge">{{ hidden }}</span>{% elif r.has_discrepancies %}<span class="badge">needs a look</span>{% else %}<span class="good">matches</span>{% endif %}</summary>
     {% if r.tab.status != "ok" %}
     <p class="bad">Unrecognized tab: {{ r.tab.reason }}</p>
     {% else %}
     <p>Payroll {{ money(r.payroll) }}; matched rows add up to {{ money(r.matched_counted_total) }}{% if r.payroll_differs %} <span class="bad">(differs)</span>{% endif %}.</p>
     {% if r.cap_differs %}<p class="bad">This tab's CAP ({{ money(r.tab.cap) }}) differs from the summary cap ({{ money(r.sheet_cap) }}).</p>{% endif %}
-    {% if r.unknown_teams %}<p class="warn">Unknown NHL teams: {{ r.unknown_teams|join(", ") }}.</p>{% endif %}
+    {% set unknown = unknown_teams(r) %}{% if unknown %}<p class="warn">Unknown NHL teams: {{ unknown|join(", ") }}.</p>{% endif %}
     {% if r.missing_from_tab %}<p>On the Yahoo roster, missing from the tab: {% for p in r.missing_from_tab %}{{ p.name }}{% if p.player_id in r.in_ir_slot %} <span class="muted">(IR slot)</span>{% endif %}{{ ", " if not loop.last }}{% endfor %}.</p>{% endif %}
-    {% for m in r.rows if m.player_id is none %}
+    {% set tr = tab_reviews.get(r.tab.name) %}
+    {% for m in listed_rows(r) %}
+    {% set rv = tr.reviews.get(m.row.row) if tr else none %}
     <div class="admin-review">
       <p>Row {{ m.row.row }}: <strong>{{ m.row.name or "(no name)" }}</strong> {{ m.row.position }} {{ m.row.team }} {{ money(m.row.salary) }}{% if not m.row.counted %} <span class="muted">({{ m.row.ir }})</span>{% endif %} — not on the Yahoo roster.</p>
-      {% if m.result and m.result.candidates %}
+      {% if rv and rv.shared %}
+      <p class="bad">Can't match it here: {{ rv.shared }}.</p>
+      {% elif rv %}
+      {% if rv.hint %}
+      <p class="warn">Looks like <strong>{{ rv.hint.candidate.name }}</strong>{% if rv.hint_team %} ({{ rv.hint_team }}){% endif %}, {% if rv.hint.owner %}on <strong>{{ rv.hint.owner }}</strong>{% else %}available in Yahoo{% endif %}: a stale row.</p>
+      {% endif %}
+      {% if rv.suggestions %}
       <div class="toolbar">
-        {% for c in m.result.candidates %}
+        {% for sg in rv.suggestions %}
         <form method="post" action="/admin/sheet/confirm">
           <input type="hidden" name="tab" value="{{ r.tab.name }}">
           <input type="hidden" name="key" value="{{ m.key }}">
-          <input type="hidden" name="player_id" value="{{ c.candidate.player_id }}">
-          <button class="chip" type="submit">{{ c.candidate.name }} <span class="muted">{{ c.candidate.position }} · {{ "%.0f"|format(c.score) }}</span></button>
+          <input type="hidden" name="player_id" value="{{ sg.candidate.player_id }}">
+          <button class="chip" type="submit">{{ sg.candidate.name }} <span class="muted">{{ sg.candidate.position }} · {{ sg.reasons|join(" · ") }}</span></button>
         </form>
         {% endfor %}
       </div>
+      {% endif %}
+      <form method="post" action="/admin/sheet/confirm" class="admin-row">
+        <input type="hidden" name="tab" value="{{ r.tab.name }}">
+        <input type="hidden" name="key" value="{{ m.key }}">
+        <select name="player_id" aria-label="Choose from roster for row {{ m.row.row }}" required>
+          <option value="" selected>Pick a player</option>
+          {% for ch in tr.chooser %}
+          <option value="{{ ch.player_id }}">{{ ch.label }}</option>
+          {% endfor %}
+        </select>
+        <button class="btn secondary" type="submit">Choose from roster</button>
+      </form>
       {% endif %}
     </div>
     {% endfor %}

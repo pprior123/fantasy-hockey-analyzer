@@ -13,9 +13,12 @@ from itsdangerous import URLSafeTimedSerializer
 
 from fha.domain.names import normalize_name
 from fha.services.aliases import load_aliases
+from fha.services.free_agents import row_key
+from fha.services.league_sheet import load_league_sheet, tab_reports
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as SETTINGS_COLLECTION
 from fha.services.settings import RATING
+from fha.services.sheet_update import _row as writer_row
 from fha.sources.google_auth import GoogleAuthError
 from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet
 from fha.sources.league_sheet.parse import parse_sheet
@@ -395,6 +398,262 @@ def test_a_row_match_must_be_a_tab_row_and_a_roster_player(
         "kind": "error",
         "text": text,
     }
+
+
+# ---------------------------------------------------------------- row review (smarter match)
+
+OTHER = TEAM2.roster[0].player  # on Team 2: a stale row on Pinecone names him
+REVIEW_GRID = s.grid(
+    replace(
+        sheet_tab(
+            "Pinecone",
+            TEAM1,
+            [
+                s.Player("Zed Nobody", "C", "TBL", 900_000),
+                s.Player("", "", "", 500_000),  # a buyout line: no name
+                s.Player(OTHER.name, "C", "", 800_000),
+                s.Player(FREE[0].name, "LW", "", 700_000),
+            ],
+        ),
+        below=[
+            s.IRRow("IR", s.Player("Ira Slot", "D", "TOR", 600_000)),
+            s.IRRow("Note"),
+            s.IRRow("IR", s.Player("Otto Outside", "C", "TOR", 400_000)),
+        ],
+    )
+)
+
+
+def review_client(services: Any = None) -> TestClient:
+    c = client(services)
+    upload_sheet(c, to_xlsx(REVIEW_GRID))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    return c
+
+
+def confirm_forms(html: str) -> list[str]:
+    """The row keys that have a confirm control on the page."""
+    return re.findall(r'action="/admin/sheet/confirm".*?name="key" value="([^"]*)"', html, re.S)
+
+
+def test_a_buyout_line_and_an_ir_row_below_the_block_get_no_controls() -> None:
+    html = review_client().get("/admin").text
+    assert re.search(r"Row \d+: <strong>\(no name\)</strong>", html)  # the buyout line is listed
+    assert "Otto Outside" not in html  # below the IR block: may be a contact line
+    keys = set(confirm_forms(html))
+    assert "zed nobody|F" in keys
+    assert "ira slot|D" in keys  # inside the IR block
+    assert "|?" not in keys  # the buyout line's key
+    assert not any(k.startswith("otto") for k in keys)
+
+
+def test_the_page_renders_reasons_hints_and_the_chooser() -> None:
+    html = review_client().get("/admin").text
+    assert re.search(r"<span class=\"muted\">[^<]* · name \d+</span>", html)
+    assert (OTHER.nhl_team, FREE[0].nhl_team) == ("Mon", "Mon")  # Yahoo's code; shown as MTL
+    assert (
+        f"Looks like <strong>{OTHER.name}</strong> (MTL), on <strong>Team 2</strong>: a stale row."
+    ) in html
+    assert (
+        f"Looks like <strong>{FREE[0].name}</strong> (MTL), available in Yahoo: a stale row."
+        in html
+    )
+    assert 'aria-label="Choose from roster for row ' in html
+    for e in TEAM1.roster:
+        assert f'<option value="{e.player.player_id}">{e.player.name} · ' in html
+    assert re.search(r"<option [^>]*>[^<]*\(on row \d+\)</option>", html)
+
+
+def test_rendering_admin_binds_nothing_and_changes_no_status() -> None:
+    svc = make_services()
+    c = review_client(svc)
+    c.get("/admin")  # the page's own automatic matches (bind once) are stored here
+    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    statuses = writer_statuses(svc)
+    first = c.get("/admin").text
+    after = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    assert after == before
+    assert writer_statuses(svc) == statuses
+    assert statuses["zed nobody|F"] in ("review", "unmatched")
+    for key in ("zed nobody|F", f"{normalize_name(OTHER.name)}|F", "ira slot|D"):
+        assert key in confirm_forms(first)  # offered with suggestions, still unbound
+        assert key not in after["entries"]["Pinecone"]
+    assert c.get("/admin").text == first
+
+
+def writer_statuses(svc: Any) -> dict[str, str]:
+    """Each Pinecone row's status as the sheet writer sees it (SPEC §4a "Writing")."""
+
+    async def read() -> dict[str, str]:
+        stored = await load_league_sheet(svc.repo)
+        assert stored is not None
+        reports = await tab_reports(svc.repo, stored[0], DEMO.teams, await load_aliases(svc.repo))
+        [mine] = [r for r in reports if r.tab.name == "Pinecone"]
+        return {m.key: writer_row(m).status for m in mine.rows}
+
+    return asyncio.run(read())
+
+
+def test_confirming_a_chooser_pick_binds_it() -> None:
+    c = review_client()
+    pick = TEAM1.roster[-1].player  # missing from the tab, not a suggestion needed
+    form = {"tab": "Pinecone", "key": "zed nobody|F", "player_id": pick.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "ok",
+        "text": "Pinecone: row matched.",
+    }
+    html = c.get("/admin").text
+    assert "<strong>Zed Nobody</strong>" not in html
+    assert "zed nobody|F" not in confirm_forms(html)
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("|?", "Pinecone: that row isn't up for review."),  # the buyout line
+        ("otto outside|F", "Pinecone: that row isn't up for review."),  # below the block
+    ],
+)
+def test_confirming_a_row_not_up_for_review_is_refused(key: str, text: str) -> None:
+    c = review_client()
+    form = {"tab": "Pinecone", "key": key, "player_id": TEAM1.roster[-1].player.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {"kind": "error", "text": text}
+
+
+def test_confirming_a_matched_row_is_refused() -> None:
+    c = review_client()
+    first = TEAM1.roster[0].player
+    key = row_key(first.name, first.display_position.split(",")[0])
+    form = {"tab": "Pinecone", "key": key, "player_id": first.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "error",
+        "text": "Pinecone: that row isn't up for review.",
+    }
+
+
+def test_the_chooser_starts_with_an_empty_placeholder_and_an_empty_pick_binds_nothing() -> None:
+    """SM-R1 F2: a stray tap on "Choose from roster" can't bind the first player."""
+    svc = make_services()
+    c = review_client(svc)
+    html = c.get("/admin").text
+    selects = re.findall(r'<select name="player_id"[^>]*>(.*?)</select>', html, re.S)
+    assert selects
+    for select in re.findall(r'<select name="player_id"[^>]*>(.*?)</select>', html, re.S):
+        first = re.search(r"<option[^>]*>", select)
+        assert first is not None
+        assert first.group(0) == '<option value="" selected>'
+    assert html.count('<option value="" selected>Pick a player</option>') == len(
+        re.findall(r'<select name="player_id"[^>]* required>', html)
+    )
+    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    form = {"tab": "Pinecone", "key": "zed nobody|F", "player_id": ""}
+    response = c.post("/admin/sheet/confirm", data=form, follow_redirects=False)
+    assert response.status_code == 400  # an empty field is a missing one: the 400 page
+    assert asyncio.run(svc.repo.get("league_sheet", "row_bindings")) == before
+    assert "zed nobody|F" in confirm_forms(c.get("/admin").text)
+
+
+SHARED_GRID = s.grid(
+    replace(
+        sheet_tab("Pinecone", TEAM1, [s.Player("Zed Nobody", "C", "TBL", 900_000)]),
+        below=[
+            s.IRRow("IR", s.Player("Ira Slot", "D", "TOR", 600_000)),
+            s.IRRow("Note"),
+            s.IRRow("IR", s.Player("Zed Nobody", "C", "TBL", 400_000)),
+        ],
+    )
+)
+
+
+def test_a_key_a_counted_row_shares_with_a_hidden_row_is_refused() -> None:
+    """SM-R1 F3: binding the key would put both rows on one player, so neither binds."""
+    svc = make_services()
+    c = client(svc)
+    upload_sheet(c, to_xlsx(SHARED_GRID))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    html = c.get("/admin").text
+    rows = [int(n) for n in re.findall(r"Row (\d+): <strong>Zed Nobody</strong>", html)]
+    assert len(rows) == 1  # the counted row; the hidden one isn't listed
+    [hidden] = [r.row for r in parse_sheet_rows(svc) if r.name == "Zed Nobody" and not r.counted]
+    message = (
+        f"rows {rows[0]} and {hidden} read the same (name and position); change one in the sheet"
+    )
+    assert f"Can't match it here: {message}." in html
+    assert "zed nobody|F" not in confirm_forms(html)
+    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    form = {
+        "tab": "Pinecone",
+        "key": "zed nobody|F",
+        "player_id": TEAM1.roster[-1].player.player_id,
+    }
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "error",
+        "text": f"Pinecone: {message}.",
+    }
+    after = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    assert after == before
+    assert "zed nobody|F" not in after["entries"]["Pinecone"]
+
+
+def parse_sheet_rows(svc: Any) -> tuple[Any, ...]:
+    stored = asyncio.run(load_league_sheet(svc.repo))
+    assert stored is not None
+    [tab] = [t for t in stored[0].tabs if t.name == "Pinecone"]
+    return tab.rows
+
+
+def test_a_hidden_rows_name_and_unknown_team_never_reach_the_page() -> None:
+    """SM-R1 F1: the Unknown NHL teams warning reads only rows the page lists."""
+    grid = s.grid(
+        replace(
+            sheet_tab("Pinecone", TEAM1, [s.Player("Zed Nobody", "C", "Qqshown", 900_000)]),
+            below=[
+                s.IRRow("IR", s.Player("Ira Slot", "D", "Qqinblock", 600_000)),
+                s.IRRow("Note"),
+                s.IRRow("IR", s.Player("Qqhiddenname", "C", "Qqhiddenteam", 400_000)),
+            ],
+        )
+    )
+    c = client()
+    upload_sheet(c, to_xlsx(grid))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    html = c.get("/admin").text
+    assert "Unknown NHL teams: Qqinblock, Qqshown." in html
+    assert "Qqhiddenname" not in html
+    assert "Qqhiddenteam" not in html
+
+
+def test_a_hidden_row_alone_is_the_badge_by_row_number() -> None:
+    """SM-R1 F6: a fully matched tab whose only unmatched row isn't listed."""
+    every = [
+        s.Player(e.player.name, e.player.display_position.split(",")[0], "", 1_000_000)
+        for e in TEAM1.roster
+    ]
+    grid = s.grid(
+        replace(
+            s.TeamTab("Pinecone", every[:-1]),
+            below=[  # the last player in the IR block, matched; the hidden row below it
+                s.IRRow("IR", every[-1]),
+                s.IRRow("Note"),
+                s.IRRow("IR", s.Player("Qqhiddenname", "C", "Qqteam", 1)),
+            ],
+        ),
+        sheet_tab("Maple", TEAM2),
+    )
+    svc = make_services()
+    c = client(svc)
+    upload_sheet(c, to_xlsx(grid))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    [hidden] = [r.row for r in parse_sheet_rows(svc) if r.name == "Qqhiddenname"]
+    html = c.get("/admin").text
+    section = html.split('id="discrepancies"')[1].split("</section>")[0]
+    assert section.count("<details") == 1  # Pinecone only
+    note = f"Row {hidden}, outside the IR block, isn&#39;t matched (not shown)"
+    assert f'<span class="badge">{note}</span>' in section
+    assert "needs a look" not in section
+    assert "(differs)" not in section
+    assert "Qqhiddenname" not in html
+    assert "Qqteam" not in html
 
 
 def test_a_bound_unrecognized_tab_and_cap_and_team_notes() -> None:

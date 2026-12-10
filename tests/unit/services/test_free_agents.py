@@ -7,6 +7,7 @@ import pytest
 from fha.domain.matcher import NO_ALIASES, Aliases, Status
 from fha.services.free_agents import (
     FreeAgentError,
+    candidates,
     confirm,
     dismiss,
     dismissed,
@@ -291,3 +292,10 @@ async def test_cap_hit_with_bonuses_reads_back_and_duplicates_compare_it() -> No
     report = await import_free_agent_salaries(repo, rows, POOL, NO_ALIASES)
     assert report.conflicts == ("bo stone|D",)
     assert (await _rows(repo))["ada knight|F"].cap_hit_with_bonuses == 3_450_000
+
+
+def test_candidates_carry_yahoo_eligible_positions() -> None:
+    lw = Player("465.p.9", "9", "Ann Lee", "TOR", "C,LW", ("C", "LW", "Util"), "P")
+    [only] = candidates([lw])
+    assert only.eligible == ("C", "LW", "Util")
+    assert (only.player_id, only.name, only.team, only.position) == ("9", "Ann Lee", "TOR", "C,LW")

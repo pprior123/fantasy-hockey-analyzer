@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **revised after TO-P1** (not ready, 8 findings, all accepted; triage in §4), 2026-12-10. The owner answered F1 ("just the four", §0.1). Waiting for quality-mgr's re-review (TO-P2). The owner needs no review of plans.
+Status: **draft v3**, 2026-12-10, redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); triage in §4. Waiting for the owner's answer on incoming references (§3) and quality-mgr's full review (TO-P3). The owner needs no review of plans.
 
 ## The request
 
@@ -33,6 +33,11 @@ that's not needed anymore".
   - the preview page shows "Nothing to change" (`templates/sheet_update.html:21-22`).
 
   So reorder and tidy edits need `Change`s of their own, or they are never written and never shown.
+- The lost-answer check `_landed` calls `prepare_update`, which matches rows and can persist bindings
+  (`services/sheet_update.py:590-608`).
+- The automatic pre-check returns early when the stored plan has no changes (`services/sheet_auto.py:324-325`).
+- The tab binding document is `{"entries": {title: team_key}}`, keyed by the tab's title
+  (`services/league_sheet.py:175`). The tab's Google ID is parsed (`ParsedTab.sheet_id`, `models.py:52`).
 - `plan.added` holds each added player's row **after** the write, and `bind_written_rows` binds those rows' keys
   (`services/sheet_update.py:531, 558-572`).
 
@@ -47,231 +52,183 @@ that's not needed anymore".
 
 ## 0. Decisions
 
-1. **Mechanism: A, settled by the owner's answer (TO-P1 F1).** The two candidates were:
-   - **A. Rewrite the four cells as values** (name, position, team, salary). This keeps SPEC §4a's contract: no row
-     is inserted or deleted, column A and every other cell are never read or written, and it reuses the `CellEdit`,
-     `guard` and `batchUpdate` path the IR moves use. **It is correct only if the owner's player rows hold nothing
-     else per player**: no extra seasons' salary column, no note, and no formula that points at a player's cell.
-     Otherwise that cell would silently stay with the row and end up beside a different player.
-   - **B. Move whole rows** (`moveDimension`). It carries extra columns, formats and per-row formulas. It also moves
-     anything beside the roster rows (a contact block) and rewrites references to moved cells. A SUM range whose
-     first or last row moves can shrink or shift, which would corrupt PAYROLL. B needs its own plan and review.
+0. **Why v3.** v1 and v2 made ordering part of every roster-sync write. Two reviews found 8 problems each, and the
+   High count rose, because ordering met drops, adds, unmatched rows and IR moves in one plan. v3 keeps **roster
+   sync exactly as it is** and adds **arranging** as a separate plan kind, which runs only on a tab already in sync.
+1. **Mechanism: rewrite the four cells as values.** No row is inserted, deleted or moved as a whole. Column A and
+   every other cell are never read or written. This is SPEC §4a's contract.
+   - The owner's answer (2026-12-10): his player rows hold "just the four" cells.
+   - **Prerequisite for turning arranging on (TO-P2 F1, TO-S1 point 1):** the owner confirms that no formula in the
+     sheet points at a single player cell on his tab. PAYROLL's SUM over the range and the summary's CAP and
+     PAYROLL references are fine. Until he answers, TO-1 can be built, but the entry points aren't enabled
+     (§2 phase 4 waits).
+2. **A separate pure planner, `plan_arrange(rows, layout, roster, bindings) -> ArrangePlan`.** `plan_update`, its
+   refusals and its tests are untouched. `ArrangePlan` has `changes`, `edits`, `refusals`, `rebinds` and `kind =
+   "arrange"`. Its changes are `move` (a player's four cells change row) and `tidy` (a row's text is rewritten,
+   possibly moved too).
+3. **Preconditions** (all from **one fresh read**; otherwise there's no plan, only the reason, shown on the page):
+   - **In sync:** `plan_update` on the same read and roster has no changes and no refusals. If it has changes:
+     "Update your tab first", with a link. If it has refusals, the sync page shows them.
+   - **Every named row in the counted range and the IR block is matched, each to a distinct player.**
+     - An unmatched or review row gives "Row N needs a match: confirm it in Admin" (TO-S1 point 2), never "update
+       first": a sync could turn a typo into a drop plus an add.
+     - Two rows on one player give the same message for both rows.
+   - **Four distinct recognised columns** (name, position, team, salary). Otherwise: "your tab's position or team
+     column isn't recognised" (TO-P2 F2).
+   - **No formula** in any parsed cell of the counted range or the IR block. Otherwise: "row N holds a formula".
+   - **Every named row's salary is an exact whole number of dollars**, from the parser's new `salary_exact` (the
+     number as read). Absent (`???`, text) or fractional amounts refuse: "row N's salary isn't a whole-dollar
+     number" (TO-P2 F3, TO-S1 point 1).
+   - **The final keys:** every final named row's `row_key` (name + position group) is distinct. Each one is either
+     unbound, or bound to that same player. A key stored for a different player refuses: "row N would read as
+     <stored player>". (TO-P2 F5.)
+4. **What arranging does:**
+   - **Tidy:** each matched row's name, position and team are rewritten as the app writes them: `sheet_name(member)`,
+     `member.position`, `member.team`. The salary is never changed.
+   - **Order, counted range only:** C, LW, RW, D, G, then rows with no recognisable position.
+     - The group is the first position in the tidied position cell (`C,LW` sorts as C).
+     - Within a group: salary descending, then the casefolded name, then the original row.
+   - **Slots (destinations):** the matched counted rows plus the `layout.blank_rows` that `_free` verified (every
+     target cell blank and formula-free). Rows the parser skipped are never written (TO-P2 F2, TO-S1 point 1).
+   - **Pinned:** only nameless salary lines (buyouts). They aren't slots and keep their place.
+   - **Fill:** players take the slots in row order, and leftover slots are blank, so blank rows end up after the
+     players.
+   - **IR block:** tidied in place, not reordered.
+   - **Rebinds:** one per row whose `row_key` changes, carrying the player and the source binding's `how`. They are
+     part of the plan and covered by the digest.
+   - An arranged tab plans no edits (idempotent).
+5. **Consent: "Keep my tab in order", per tab binding** (TO-P2 F6/F7, TO-S1 point 2).
+   - Stored as `{tab title, sheet_id (Google's tab ID), team_key, since}` in the league-sheet storage, beside the
+     tab bindings.
+   - It is valid only while the owner's tab binding has the same title and team **and** the fresh read's tab has
+     the same `sheet_id`. A tab recreated with the same title doesn't inherit it. `bind_tab` clears it.
+   - **Turned on only by a signed confirm on the Tidy page:**
+     - with edits: "Tidy and keep in order" writes them, and consent is saved after the verified write;
+     - with none: "Keep in order" saves consent with no Google write, after re-reading and re-planning to the same
+       signed digest (TO-P2 F7).
+   - **Turned off** by an Admin switch.
+   - The automatic path re-checks consent in `before_write` and in the last callback before the batch is sent
+     (`sheet_auto.py:358`).
+6. **Manual path: Admin → "Tidy my tab"** (`/admin/sheet/tidy`).
+   - **The preview:** a fresh read, the preconditions (or their reasons), the changes (moves and tidies), the
+     pinned lines, and the cells.
+   - **The confirm** goes through the existing pipeline: signed digest (it covers `kind`, `rebinds` and the tab's
+     `sheet_id`), attempt record, guard, protections, one `batchUpdate`, read-back.
+     - **Read-back:** a fresh parse; every edited cell holds its new value; PAYROLL is unchanged; and re-planning
+       the arrange **with the approved rebinds in memory** gives no changes and no refusals (TO-S1 point 3).
+     - Rebinds are persisted only after that check passes, and only while the binding is still current.
+     - **Lost answer:** check the fresh cell values directly, with no matching and no binding writes (TO-S1
+       point 3). `_landed` gets a value-only variant for both kinds.
+7. **Automatic path** (TO-S1 point 4):
+   - **With consent:** the stored-sheet fast path no longer ends the check when sync has no changes. An arranged
+     stored sheet still ends it, since its order is visible in the stored values. An unarranged one goes on to a
+     fresh read.
+   - **One batch per check.**
+     - Sync goes first, unchanged. If it writes or refuses, that's the check.
+     - Only when sync has nothing to write does it plan the arrange, from the fresh read. It writes if the plan is
+       clean, and logs a skip with the reason otherwise (e.g. "row 12 needs a match").
+   - **The trade-off:** after a roster change the order comes back at the next check with no sync work. Frequent
+     roster changes can delay it. Recorded in DECISIONS.
+   - Any unresolved attempt, of either kind, blocks both, as today.
+   - With the switch off, nothing changes, fast path included.
+   - Banner and log: "Ordered your tab: N rows moved" or the reason.
+8. **Unchanged:** roster sync, its plan, refusals, digest and checks, and SPEC §4a's other rules.
 
-   **The owner's answer** (2026-12-10, after looking at the sheet, relayed in
-   `fha-team/docs/relay-2026-12-10-tab-order.md`): the player rows hold **"just the four"**. So **A** is chosen and
-   B is dropped. A's assumption is now the owner's statement. SPEC §4a and DECISIONS record it, so a future layout
-   change (an extra season's column) is known to break it.
-2. **The order** over the counted range (the PAYROLL range):
-   - **group:** C, LW, RW, D, G, then no recognisable position. The group is the **first** position in the row's
-     position cell, as written after the tidy, so a `C,LW` player sorts as C.
-   - **within a group:** salary descending, then the casefolded name, then the original row.
-   - The key uses only values on the tab after the write, never TTLTST. So an ordered tab plans no edits, and the
-     preview and confirm plan the same thing.
-   - Free rows go after the last player.
-   - **The IR block is not reordered.**
-3. **Where values may go (F2).** The order writes only into these **slots**:
-   - rows the parser returned as movable player rows (named, not pinned);
-   - `layout.blank_rows` (verified by `_free`: every target cell is blank and formula-free);
-   - rows the base plan frees (drops, moves to IR).
+### Worked example
 
-   Every other range row is untouched, including a row the parser skipped because it has no name and no salary but
-   has a formula or text in another target cell. The players fill the slots in row order, and the slots left over
-   are cleared. The domain gets the row set from the parser, so it never picks a destination the parser didn't
-   check.
-4. **Pinned rows are never written (F2, F3).** A pinned row is neither moved nor tidied:
-   - a row with **no name** (a salary line, a buyout);
-   - a row with a **formula** in any of its four cells (`has_formula`), counted or IR;
-   - a named row whose salary holds **no number** (`???`);
-   - a row whose salary isn't a **whole number of dollars** (F3). The parser keeps the exact amount beside the
-     rounded one (`TabRow.salary_exact`), and a row whose exact amount differs from the whole dollars is pinned. Cap
-     hits are whole dollars, so this should be rare. Pinning means a rewrite can never round one away, and the
-     read-back never has to compare fractions.
+Counted rows 6–13, IR block 15–16. Every row is matched and in sync; all salaries are whole dollars, with no
+formulas.
 
-   Pinned rows never refuse the plan. The preview lists each one with its reason ("row 14 stays: it holds a
-   formula"). A pinned row breaks the order around it; that is accepted.
+The tab as read:
+- 6 smith, bob, `_LW`, TOR, 2.0M
+- 7 Doe, Jon, D, 5.0M
+- 8 Roe, Al, `C,LW`, 1.0M
+- 9 (no name), 0.5M: a buyout, pinned
+- 10 Poe, Ed, G, 3.0M
+- 11 Coe, Cy, C, 4.0M
+- 12 blank (`_free`)
+- 13 Loe, Lu, RW, 0.75M
 
-   The base plan's existing refusals are unchanged: a drop or IR move of a formula row or a row with no salary
-   number still refuses (`_unmovable`, the drop-formula check). A fractional-salary row that must move to or from
-   IR is refused the same way: "row N's salary isn't whole dollars: move it by hand".
-5. **Tidy.** For each **matched, unpinned** row, counted or IR, the name, position and team cells are rewritten the
-   way the app writes an added player:
-   - the name is `sheet_name(member)`, "Last, First" from Yahoo (never by title-casing the cell);
-   - the position is `member.position` (`display_position`, so `_LW` becomes `LW`);
-   - the team is `member.team`.
+The slots are 6, 7, 8, 10, 11, 12 and 13. After:
+- 6 Coe (C)
+- 7 Roe (C,LW)
+- 8 Smith, Bob (LW, tidied)
+- 9 the buyout
+- 10 Loe (RW)
+- 11 Doe (D)
+- 12 Poe (G)
+- 13 blank
 
-   The salary is never changed by the tidy. A moved row's salary is copied whole, and only whole-dollar rows move
-   (§0.4).
-6. **Unmatched rows when arranging (F4).** In an arranging plan, a named row matched to no roster player is a drop
-   only when it is **identified**: its stored row binding names a player who has left the roster. This is the rule
-   the automatic path's drop guard already applies (`_unidentified_drops`, `services/sheet_auto.py:168-187`).
-   - An unidentified unmatched row is **left as it is**: not cleared, not tidied, and pinned for the order. The
-     preview lists it: "row N (smith bob): no roster player matches; left as is. Confirm it in Admin, or tick 'drop
-     this row'". A tick makes it a drop, as for review rows today.
-   - So a messy row can't become a drop plus an add with a new salary without the owner choosing it.
-   - If that leaves an add with no free row, the plan refuses as today ("no free blank row").
-   - The roster-sync drops of the existing non-arranging path are unchanged.
-7. **Binding keys (F5).**
-   - Before anything is sent, the plan computes each final row's `row_key` (name + position group) for every named
-     row in the counted range and the IR block: moved, tidied, added and untouched.
-   - If two final rows would share a key, the plan **refuses** and names both rows. Two players with one normalized
-     name and group can't be told apart by key (`league_sheet.py:295-306`).
-   - The plan carries `rebinds: tuple[(key, player_id, how), ...]`: one for each tidied row whose key changes, with
-     the source binding's `how` (`confirmed` stays confirmed), and one for each add (`written`).
-   - `rebinds` is part of the plan, so the signed digest covers it.
-   - The write stores them through `bind_written_rows`, extended to take entries. `_added_keys` is replaced by
-     `plan.rebinds`, so duplicate keys can't hide in a dict.
-8. **When it runs (F6, F7).**
-   - **The manual "Update my tab"** always arranges (tidy + order). It is the one-time fix: Admin shows a **"Tidy my
-     tab"** line linking to it until the owner has confirmed one arranged write.
-   - That confirmation is stored. After a verified, written manual arranged write, the app saves `arranged_since`
-     (the date) with the tab binding, and clears it when the tab's binding changes (`bind_tab`).
-   - **The automatic update arranges only when `arranged_since` is set.** Until then it plans as today, with roster
-     edits only, and a written banner and log entry carry the note "Your tab hasn't been tidied yet: Admin → Tidy my
-     tab". So it never makes the first rewrite.
-   - After the first manual tidy, it keeps the order even when Yahoo changes a player's position or team: an explicit
-     flag, not a "looks arranged" test (F6).
-   - There is no `tab_untidy` skip code. An automatic check with nothing to write still logs nothing, as today (F8).
-   - **One mode per write, carried through.** The mode (`arrange`) is decided once per write:
-     - the manual GET and POST use True;
-     - the automatic path uses the flag as read at the start of its check, and the flag is re-checked in
-       `before_write`.
-   - That mode is passed to:
-     - the stored-sheet pre-check;
-     - the fresh-read plan;
-     - the final recomputation in `write_update`;
-     - the digest (the mode is hashed);
-     - the read-back's `prepare_update`. Its "nothing left to change" uses the same mode, so leftover ordering work
-       fails the read-back.
-   - The `up_to_date` early return (`services/sheet_update.py:328`) stays correct because move and tidy are
-     `changes` (§0.9).
-9. **Changes.** `Action` gains `"move"` (a player's cells change row) and `"tidy"` (a row's text is rewritten,
-   `to_row` is the final row). A drop, add or IR move keeps its own kind, with `to_row` set to the final row.
-   `Change.from_row` stays the row as read; the drop guard depends on it. `plan.added` holds final rows.
-10. **Unchanged:** every other refusal and check in SPEC §4a, including shape, cap, review rows, slot counts,
-    protections, the 35-second budget and the fresh roster read on the automatic path.
-
-### Worked example (mechanism A)
-
-Counted rows 6–13 and IR block 15–16. The tab as read, all salaries whole dollars:
-
-| Row | Name | Pos | Team | Salary | Note |
-|---|---|---|---|---|---|
-| 6 | smith, bob | _LW | TOR | 2,000,000 | matched (Bob Smith, `LW`) |
-| 7 | Doe, Jon | D | BOS | 5,000,000 | matched |
-| 8 | Roe, Al | C,LW | NYR | 1,000,000 | matched |
-| 9 | (none) | | | 500,000 | buyout line: pinned |
-| 10 | Poe, Ed | G | EDM | 3,000,000 | matched |
-| 11 | Coe, Cy | C | VAN | 4,000,000 | matched |
-| 12 | | | | | blank (`_free`) |
-| 13 | Loe, Lu | RW | CHI | =B2 | formula: pinned |
-
-The slots are 6, 7, 8, 10, 11 and 12. After the plan:
-
-| Row | Name | Pos | Salary | Note |
-|---|---|---|---|---|
-| 6 | Coe, Cy | C | 4.0M | |
-| 7 | Roe, Al | C,LW | 1.0M | |
-| 8 | Smith, Bob | LW | 2.0M | tidied |
-| 9 | the buyout line | | | pinned |
-| 10 | Doe, Jon | D | | |
-| 11 | Poe, Ed | G | | |
-| 12 | | | | blank |
-| 13 | Loe, Lu | RW | | pinned |
-
-Changes:
-- move Coe 11→6;
-- move Roe 8→7;
-- tidy Smith 6→8;
-- move Doe 7→10;
-- move Poe 10→11.
-
-PAYROLL is unchanged, and re-planning the result gives no changes. If Smith's key had changed ("smith, bob" plus a
-blank position), `rebinds` would carry his new key with the old `how`.
+Changes: move Coe 11→6, Roe 8→7, Loe 13→10, Doe 7→11 and Poe 10→12, and tidy Smith 6→8. PAYROLL is unchanged, and
+re-planning gives none.
 
 ## 1. Alternatives
 
-- **Whole-row moves (`moveDimension`) or `sortRange`.** Mechanism B (§0.1). It's the fallback if the rows hold
-  other per-player cells.
-  - Both move cells the app may not read.
-  - `moveDimension` rewrites references, including a SUM range's endpoints.
-  - `sortRange` can't express C, LW, RW, D, G without a helper column.
-- **A separate "Tidy my tab" write path.** Rejected: it would duplicate the preview, digest, guard, protections,
-  attempt records and read-back.
-- **A "looks arranged" test to switch the automatic upkeep on.** Rejected after TO-P1 F6:
-  - an add or a Yahoo position change would turn it off;
-  - an old tab sorted by `_C`/`_LW` labels could look ordered and be tidied unprompted.
-
-  An explicit stored flag set by the owner's confirmed tidy has neither problem.
-- **The automatic update making the first rewrite.** Rejected: the owner wants the one-time fix first, and a
-  whole-tab rewrite should be previewed.
-- **Ordering by TTLTST within a position.** Rejected: it changes daily, and the tab's own values couldn't show
-  whether it is in order.
-- **Carrying fractional salaries exactly instead of pinning them.** Rejected for now: it needs a float path through
-  `CellValue`, the writer and the read-back, for amounts that cap hits shouldn't have.
+- **Ordering inside every roster-sync write** (v1, v2). Rejected after TO-P1 and TO-P2, for the reasons in §0.0.
+- **Whole-row moves (`moveDimension`) or `sortRange`.** Rejected: they move cells the app may not read and rewrite
+  references, and `sortRange` can't express this order.
+- **Pinning rows with formulas, `???` or fractional salaries** (v2). Rejected: refusing with the row named is
+  simpler and costs only the ordering. The owner fixes the row, or leaves the tab unordered.
+- **"Leave an unmatched row as is" (the relay).** Rejected as unsafe while arranging: a kept typo row beside an add
+  lists one player twice and counts his salary twice (TO-P2 F4). The row goes to Admin's match review first; the
+  smarter-match work (PR #37) makes that easier.
+- **A switch without a signed preview.** Rejected: the first permutation must be seen first (TO-S1 point 2).
 
 ## 2. Phases
 
-One task per phase, one commit each, a fresh developer session each, every phase green. TO-1 starts after TO-P2.
+One task per phase, one commit each, a fresh developer session each, every phase green. Split at the data and
+planner boundary (TO-P2 F8).
 
-### Phase 1 (TO-1): the parser and the domain. Test first.
-
-- **`sources/league_sheet/parse.py`:**
-  - `SheetRow` gets `salary_exact: float | None` (the number as read);
-  - the layout's slot set comes from parsed movable rows plus `_free` rows. Skipped rows are never slots.
-- **`domain/sheet_update.py`:** `plan_update(..., arrange: bool = False, bindings=...)`. With `arrange`:
-  - the unidentified-unmatched rule (§0.6);
-  - after the base fills: tidy unpinned matched rows, order the slots (§0.2–§0.4), the final-key collision check and
-    `rebinds` (§0.7), `move`/`tidy` changes, and `added` remapped (§0.9);
-  - every existing refusal is unchanged with `arrange=False`, and existing tests pass untouched.
-- **Tests (parser-backed, on synthetic grids):**
-  - the worked example;
-  - a skipped row holding a position formula is never written;
-  - a matched IR row holding a formula isn't tidied;
-  - a fractional salary pins its row, and refuses an IR move;
-  - two confirmed players whose final keys collide refuse;
-  - an unidentified unmatched row is left as is and listed, an identified one is dropped, and a ticked one is
-    dropped;
-  - multi-position, unknown position, and ties in salary.
-- **Hypothesis properties:**
-  - every individual unpinned salary and four-cell tuple is preserved (one player's cells end in one slot);
-  - pinned and non-slot rows are never edited;
-  - PAYROLL after equals PAYROLL before plus the roster edits' net;
-  - arranging twice gives no edits;
-  - `guard` passes.
-- **mutmut** on `fha.domain.sheet_update*` (`rm -rf mutants` first). Treat every status other than `killed` as a
-  survivor and hand-check it.
-
-### Phase 2 (TO-2): services and pages
-
-- **`services/sheet_update.py`:**
-  - one `arrange` mode per write, through the GET, the POST, the final recomputation, the digest and the read-back
-    (§0.8);
-  - `rebinds` stored after a verified write;
-  - `arranged_since` set after a verified manual arranged write.
-- **`services/league_sheet.py`:** `bind_written_rows` takes entries; `bind_tab` clears `arranged_since`.
-- **`services/sheet_auto.py`:**
-  - the mode from `arranged_since`, re-checked in `before_write`;
-  - the not-yet-tidied note on written results.
-- **`templates/sheet_update.html`:** wording for `move` and `tidy`, the pinned and left-as-is rows.
-- **`_sheet_auto_result.html`:** the note on a written banner (F8).
-- **`admin.py` / `admin.html`:** the "Tidy my tab" line until `arranged_since` is set.
-- **Tests:**
-  - a manual permute-only confirm writes (not "Nothing to write");
-  - a change between preview and confirm is refused by the digest;
-  - the read-back fails on leftover order and passes on a clean arranged write;
-  - rebinds keep `confirmed`;
-  - the automatic path before the flag writes roster edits only, with the note;
-  - after the flag it keeps the order after an add, a drop that leaves a hole, and a Yahoo position change;
-  - the flag is cleared on a rebind of the tab.
-
-  All tests use synthetic sheets, with no network.
-
-### Phase 3 (TO-3): docs
-
-- **SPEC §4a** "Writing" and "Automatic update": the order, slots, pinned rows, tidy, unidentified unmatched rows,
-  the key check, the flag, and the mechanism chosen.
-- **DECISIONS:** a new dated entry, "My tab is kept in position order", with §0 and §1.
-- The plan's implementation notes.
+1. **TO-1: `row_key` to `domain/`, and `salary_exact`.**
+   - Move the key's definition (`services/free_agents.py:42-45`) into `domain/names.py` (or `domain/sheet_keys.py`).
+     The service re-exports it, so behaviour is unchanged.
+   - The parser's `SheetRow.salary_exact: float | None` (the number as read). The stored codec is unchanged, so a
+     stored row has none.
+   - Parser-backed tests: whole, fractional, text and blank amounts. The stored round trip leaves it None.
+   - Dormant: nothing uses it yet.
+2. **TO-2: `plan_arrange`, pure, test-first.**
+   - The preconditions, tidy, slots, order, pinned lines, final-key check and rebinds (§0.3–§0.4).
+   - Tests:
+     - the worked example;
+     - each refusal, with the row named;
+     - a skipped row with a position formula is never written;
+     - two players whose final keys collide;
+     - a stored key for another player;
+     - `C,LW`, an unknown position, and salary ties.
+   - Hypothesis properties:
+     - each player's four cells end up in exactly one slot;
+     - pinned lines and non-slot rows are never edited;
+     - PAYROLL is unchanged;
+     - arranging twice gives no edits;
+     - `guard` passes.
+   - mutmut on the new module and any `domain` module touched (`rm -rf mutants` first). Treat every status other
+     than `killed` as a survivor and hand-check it.
+3. **TO-3: the manual Tidy page and consent.**
+   - The route, template, preview and confirm, with `kind` in the digest.
+   - The read-back with in-memory rebinds, then persisting them.
+   - The value-only lost-answer check.
+   - Consent storage and validity (§0.5), the zero-edit "Keep in order", the Admin switch (off), `bind_tab`
+     clearing it.
+   - Tests:
+     - a permute-only confirm writes;
+     - a change between preview and confirm is refused;
+     - a lost reply leaves bindings untouched;
+     - a rebind during the write;
+     - a recreated tab (new `sheet_id`) has no consent;
+     - zero-edit consent.
+4. **TO-4: the automatic path.** §0.7: the fast path with consent, one batch per check, the re-checks, the log and
+   banner.
+   - Tests:
+     - the switch off is unchanged;
+     - with it on: sync first, then arrange at the next check;
+     - a refusal is logged;
+     - consent withdrawn mid-check;
+     - an unresolved attempt blocks.
+   - The Admin "Tidy my tab" link is enabled only once the owner has answered §3.
+5. **TO-5: docs.**
+   - SPEC §4a: "Arranging my tab" and the automatic path.
+   - DECISIONS: a new dated entry with §0, §1 and the trade-off.
+   - The plan's notes.
 
 Gates in every phase, run by developer before the commit. Quiet output: log to a file and print the summary and
 failures only.
@@ -283,14 +240,17 @@ uv run mypy src scripts
 uv run pytest --cov --cov-report=json < /dev/null && uv run python scripts/check_coverage.py
 ```
 
-After the merge, the owner runs the one-time tidy (Admin → Tidy my tab → preview → confirm). The operator tells him
-when it's live.
+After the merge, the owner opens Admin → Tidy my tab, checks the preview and confirms.
 
 ## 3. Open questions
 
-None. The owner's answer on other per-player cells (2026-12-10) is "just the four" (§0.1).
+- **For the owner (blocks enabling the entry points, not building):** does any formula anywhere in the league sheet
+  (another tab, the summary) point at a single player's cell on your tab, rather than your PAYROLL total? Asked
+  2026-12-10.
 
 ## 4. Review triage
+
+### TO-P1 (v1)
 
 TO-P1 (quality-mgr, 2026-12-10, at `b6dfb60`): **not ready**, 8 findings (5 High, 2 Medium, 1 Low). team-lead
 checked each one against the code. Report: `fha-team/docs/reports/TO-P1-quality-mgr.md`; the log is on PR #36.
@@ -305,6 +265,32 @@ checked each one against the code. Report: `fha-team/docs/reports/TO-P1-quality-
 | F6 | Medium | `arranged` as "no edits" is false exactly when an add arrives; Yahoo metadata changes would switch upkeep off. | Confirmed by reading `plan_update`'s add path. | **Accepted.** §0.8: an explicit `arranged_since` flag, set by the owner's confirmed manual tidy and cleared on rebind, replaces the predicate. |
 | F7 | Medium | The mode must be carried through the final recomputation and the read-back. | Confirmed: `services/sheet_update.py:322, 328, 636` call `prepare_update` without a mode. | **Accepted.** §0.8 decides the mode once per write and passes it through every call and the digest. |
 | F8 | Low | The written banner doesn't render `reason`, and log dedup is consecutive only. | Confirmed: `_sheet_auto_result.html:3-6`, `sheet_auto.py:139`. | **Accepted.** The note is added to the written banner and log. The `tab_untidy` skip is dropped, since the flag makes it unnecessary. |
+
+### TO-P2 (v2, quality-mgr, 2026-12-10, at `3c165e1`): not ready, 8 findings (6 High, 1 Medium, 1 Low)
+
+team-lead checked each against the code. The log is on PR #36. All are accepted; v3's redesign resolves or removes
+them:
+
+| # | Severity | Finding | Resolution in v3 |
+|---|---|---|---|
+| F1 | High | Incoming row references are not yet checked. | §0.1: the owner's answer is a prerequisite for enabling (§3). |
+| F2 | High | Require four distinct columns; settle whether base drops may clear pinned rows. | §0.3 refuses without four columns. There are no drops in an arrange plan, and pinned rows are only nameless lines. |
+| F3 | High | Exact salary through storage and planning. | §0.3: `salary_exact` from a fresh read only; absent or fractional refuses; the codec is unchanged. |
+| F4 | High | A kept unmatched row plus an add is a duplicate charge; drops must be distinct. | §0.3: arranging needs every row matched to a distinct player and sync clean, so there are no adds or drops. |
+| F5 | High | Stored destination keys; rebinds versus read-back. | §0.3: the final-key check covers stored bindings. §0.6: verify with in-memory rebinds, then persist. |
+| F6 | High | Consent scoped to the tab binding and re-checked before sending. | §0.5: title, `sheet_id` and team, cleared by `bind_tab`, re-checked in both callbacks. |
+| F7 | Medium | A tab that needs no edits can't opt in. | §0.5: a zero-edit signed "Keep in order". |
+| F8 | Low | Split at the data and planner boundary. | §2: five phases, with `row_key` moved to the domain first. |
+
+### TO-S1 (strategy check, quality-mgr, 2026-12-10): sound with changes, 4 points, all accepted
+
+1. Destinations, refusing absent or fractional salaries, a fresh parse, and the references answer as a
+   prerequisite: §0.1, §0.3, §0.4.
+2. Unmatched rows go to "needs a match", never "update first". Consent per tab ID and binding, from a signed
+   preview, zero edits included: §0.3, §0.5.
+3. Rebinds are verified with the approved mappings and persisted after; the lost-answer check reads values only:
+   §0.6.
+4. The automatic fast path with consent, the lag trade-off, actionable refusals: §0.7.
 
 ## 5. Implementation notes
 

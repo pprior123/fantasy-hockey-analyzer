@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **approved, v3.3 (§0.9 pending a strategy check, TO-S2)**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turns arranging on. The owner needs no review of plans.
+Status: **approved, v3.4 (§0.9 after the strategy check TO-S2, sound with changes, 4 points folded in)**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turns arranging on. The owner needs no review of plans.
 
 ## The request
 
@@ -186,43 +186,75 @@ that's not needed anymore".
    - Any unresolved attempt, of either kind, blocks both, as today.
    - With the switch off, nothing changes, fast path included.
    - Banner and log: "Ordered your tab: N rows moved" or the reason.
-8. **Unchanged:** roster sync's plan, refusals and digest, and SPEC §4a's other rules. **Changed for sync (TO-R1):**
-   its write takes part in the write generation (§0.9), and its lost-answer check reads values only (TO-3b).
-9. **Concurrency (v3.3, after TO-R1 F1-F6).** The Repository has no multi-document condition, so each rule below is
-   decided inside one document's conditional update.
-   - **The write generation (F1, F4).** One counter document for the league sheet. Every journaled write, sync or
-     arrange, manual or automatic:
-     - reads the generation `G0` **before** the fresh sheet read its plan is built from;
-     - when recording its attempt, moves the counter from `G0` to `G0+1` with a conditional update; if the counter
-       isn't `G0` any more, it refuses ("the tab changed since it was read"), with nothing sent;
-     - in the last check before sending (after the existing attempt blocker), requires the counter still at `G0+1`;
-     - after sending, whatever the result, bumps the counter again (in the `finally`).
-     So a plan is sent only if no other write started or finished between its read and its send. The start bump
-     catches a writer still in flight; the end bump catches one that started and finished inside the window. The
-     existing attempt blocker still covers the check-to-send gap. A failed end bump leaves the attempt record, which
-     the blocker sees. The automatic sync's last check also blocks on any unresolved attempt of either kind, legacy
-     records included; the manual sync keeps its warn-and-allow for an unresolved sync attempt (F4).
-   - **One binding snapshot per arrange (F2).** `prepare_arrange` reads the tab's row bindings once and uses that
-     snapshot for the sync verdict's matching (a non-persisting pass), the planner and the rebinds' expectations.
-     Persisting the rebinds always runs, even with no rebinds (TO-4a's zero-edit "Keep in order" included), and
-     inside that one conditional update also checks **every final key** of a matched player: its current entry must
-     be the snapshot's (absent counts), the rebind's, or the same player `confirmed`. Anything else is "ordering
-     unverified" (§5's TO-3c note is corrected: a confirm at a final key needing no rebind is caught here).
-   - **A player is bound once per tab (F3).** Automatic binding (`tab_reports`) never adds a key for a player who is
-     already bound at another key of the same tab in the current entries. A page matching an old stored sheet can't
-     restore a key the arranger moved. Explicit confirms are unaffected. Cost: a stale key holding a player stops his
-     new key being saved automatically (he is still matched on every page) until a confirm or a rebind replaces it.
-   - **Row bindings carry their tab binding's generation (F5).** The tab-bindings document keeps, per tab, the
-     `binding_rev` at which that tab was last bound or unbound (`tab_rev`). The row-bindings entries of a tab carry
-     the `tab_rev` they were made under (`_rev`; missing reads as 0 on both sides). Every row-binding writer passes
-     the `tab_rev` it read: equal to the stored `_rev`, it applies; higher, it first resets the tab's entries (they
-     belong to an older binding); lower, it writes nothing (a stale writer). `bind_tab`'s cleanup is the same rule
-     with the new `tab_rev`, so a confirm made after a rebind survives it. A writer that finds the tab unbound writes
-     nothing (the sync lost-answer path's `bind_written_rows` included). Readers use a tab's entries only when `_rev`
-     matches the tab's `tab_rev`. Consent's identity uses the tab's `tab_rev`.
+8. **Unchanged:** roster sync's plan and digest, the cached no-change path, and SPEC §4a's other rules. **Changed
+   for sync (TO-R1, TO-S2):** its write takes part in the write generation (§0.9), so it gains two refusals, "another
+   write is in progress" and "the tab changed since it was read"; its lost-answer check reads values only (TO-3b);
+   and the rows it binds after writing carry the binding they were planned under (§0.9). TO-6's DECISIONS entry
+   records the new refusals.
+9. **Concurrency (v3.4, after TO-R1 F1-F6 and TO-S2).** The Repository has no multi-document condition, so each
+   rule below is decided inside one document's conditional update.
+   - **The write generation and its owner (F1, F4; TO-S2 point 1).** One document for the league sheet:
+     `{gen, owner, deadline}`. Every journaled write, sync or arrange, manual or automatic, through **one helper**
+     so the paths can't diverge:
+     - reads `G0` **immediately before the fresh sheet read whose plan it sends** (a confirm's re-read, never the
+       preview's);
+     - **claims** when recording its attempt, by one conditional update: a live owner (deadline not passed) refuses,
+       "another write is in progress"; an expired owner (a request killed before its `finally`) is taken over: the
+       update clears the owner and bumps `gen`, and this request refuses, "an earlier write was interrupted: try
+       again", so the next request plans from a fresh read; otherwise `gen` must still be `G0` ("the tab changed
+       since it was read" if not), and the update sets `gen = G0+1`, `owner` = this attempt, `deadline` = now +
+       `ATTEMPT_SECONDS`. Every refusal here sends nothing;
+     - in the last check before sending (after the caller's checks and the attempt blocker), requires `gen = G0+1`,
+       `owner` = this attempt and the deadline not passed;
+     - **releases** after sending, whatever the result (in the `finally`): a conditional update that, only while
+       `owner` is still this attempt, bumps `gen` and clears `owner`. A failed release leaves the claim, which blocks
+       both kinds (manual sync included) until its deadline; the write's known result is kept and the result flags
+       the pending release, as `attempt_cleanup_failed` does today.
+     So a plan is sent only if no other write was in flight or finished between its read and its send. A live
+     claim or a failed release blocks every write. The attempt records keep their meaning: a released sync attempt
+     whose outcome is unknown still only warns a manual sync (warn-and-allow), as today. The automatic sync's last
+     check blocks on any unresolved attempt of either kind, legacy records included, excluding only its own (F4).
+     Paths that send nothing (the cached no-change path, `up_to_date`, a refusal before recording) never claim or
+     bump.
+   - **One bindings document (F5, F2's window; TO-S2 points 2 and 4).** The row bindings move into the tab-bindings
+     document: `{entries: {tab: team}, binding_rev, tab_rev: {tab: rev}, rows: {tab: {key: entry}},
+     arrange_consent}`. `bind_tab` bumps `binding_rev`, sets the tab's `tab_rev` to it and drops the tab's `rows` in
+     the **same** update (an unchanged binding is still a no-op that keeps its rows). So there is no cleanup lag, no
+     per-row `_rev` and no tombstone.
+     - **Every row writer carries the binding it was validated under:** the tab's `(team, tab_rev)` read in the same
+       snapshot as the rows it matched. Its conditional update writes nothing unless the tab is still bound to that
+       team at that `tab_rev`, and the caller reports "the tab's binding changed". That covers `tab_reports`' saves,
+       `confirm_row` (the Admin POST passes the `(team, tab_rev)` of the report it validated, never a fresh one),
+       `bind_written_rows` (the sync's planning binding, so the lost-answer path on an unbound or rebound tab writes
+       nothing), `move_row_bindings` and consent.
+     - **Consent's identity uses the tab's `tab_rev`** instead of the document-wide `binding_rev`.
+     - **Migration:** while the document has no `rows` field, readers use the old `row_bindings` document's entries
+       and `tab_rev` reads as 0; the first row writer copies them into `rows` inside its update (the legacy entries
+       are read just before it). The old document is never deleted or written again. A request from an instance
+       deployed before this change could still write the old document once; that write is lost (accepted: the
+       owner's next confirm or report re-saves it).
+     - Size: ~12 tabs × ~40 rows × ~100 bytes is well inside Firestore's 1 MiB document limit.
+   - **One binding snapshot per arrange (F2; TO-S2 point 2).** `prepare_arrange` reads the bindings document once and
+     uses that snapshot for the sync verdict's matching (a non-persisting pass), the planner and the rebinds'
+     expectations. Persisting the rebinds always runs, even with no rebinds, and inside that one conditional update
+     also checks **every final key** of a matched player: its current entry must be the snapshot's (absent counts),
+     the rebind's, or the **planned player** `confirmed`; the source checks stay. Anything else is "ordering
+     unverified" (§5's TO-3c note is corrected: a confirm at a final key needing no rebind is caught here). **The
+     zero-edit "Keep in order" saves consent in that same update**, so no confirm can land between the check and
+     the save. A confirm during the Sheets write can still turn a write into "ordering unverified"; consent is never
+     saved on that code (TO-3c note).
+   - **Automatic saves bind a player once per tab (F3; TO-S2 point 3).** A constraint on `tab_reports`' saves only;
+     explicit confirms may still leave a player at two keys. On each try of its conditional update, a per-tab index
+     of the current `rows` is built, and no key is saved for a player already bound at another key of that tab. A
+     page matching an old stored sheet can't restore a key the arranger moved. **When a save is suppressed and the
+     row's key holds a different player, that entry is deleted in the same update:** it no longer names the row's
+     player, so it must not later prove a drop (`sheet_auto.py` `_unidentified_drops` reads a stored player off the
+     roster as proof). A row whose stored player left the roster and that matches nobody keeps its entry, so the
+     left-the-roster rule is unchanged. Cost: a stale key holding a player stops his new key being saved
+     automatically (he is still matched on every page) until a confirm or a rebind replaces it.
    - **Local JSON is single-writer (F6).** It is the dev store and refuses to run on Vercel; the Repository contract
-     and SPEC §3 say its conditional put is atomic only within one writer. Firestore enforces the condition on the
-     server.
+     and SPEC §3 say its conditional put is atomic only within one serialized writer for the whole file. Firestore
+     enforces the condition on the server.
 
 ### Worked example
 
@@ -344,18 +376,30 @@ planner boundary (TO-P2 F8).
      confirmed yet" with its confirm disabled (§5, TO-3b). Tests: the page flows through the services, the switch
      only withdraws, every route refuses while `ARRANGE_ENABLED` is False, and no cell outside the parsed ranges is
      rendered.
-5b. **TO-F1 and TO-F2: the TO-R1 fix round (§0.9),** after TO-4a and before TO-4b; one commit each, split by code
-   area.
-   - **TO-F1, the attempt journal** (`sheet_update.py`, `sheet_auto.py`): the write generation for every journaled
-     write; the automatic sync's last check on either kind (F4); exact salaries in the arrange lost-answer check
-     (F7); the generated property checks position and team too (F8). Tests: each F1 interleaving in both directions
-     (a sync completing and clearing inside an arrange's window, and the inverse), a writer starting and finishing
-     inside the window, a late manual sync against the automatic one, and a late automatic one against the manual.
-   - **TO-F2, the bindings** (`league_sheet.py`, `sheet_arrange.py`, storage docs): one binding snapshot per arrange
-     and the final-key check, zero rebinds included (F2); once per tab (F3); the per-tab `tab_rev` and `_rev` rule,
-     `bind_tab`'s cleanup and the unbound-tab case (F5); local JSON's single-writer contract (F6). Tests: both F2
-     probes, the F3 order (sheet read first, bindings read last) and the left-the-roster test unchanged, the F5
-     confirm-after-rebind and lost-answer-on-unbound-tab interleavings, legacy documents without `_rev`/`tab_rev`.
+5b. **The TO-R1 fix round (§0.9),** after TO-4a and before TO-4b; one commit each, split by code area. Split in
+   four by team-lead after TO-S2 (2026-12-10) to fit one session each.
+   - **TO-F1, the write generation** (`sheet_update.py`, `sheet_auto.py`, the generation document): the helper,
+     `G0` before each fresh read, claim, last check, release, expiry takeover; the automatic sync's last check on
+     either kind (F4). Tests: each F1 interleaving in both directions (a sync completing inside an arrange's window,
+     and the inverse); a writer starting and finishing inside the window; **a writer already in flight when another
+     reads `G0`** (TO-S2 point 1); a failed release blocks both kinds, manual sync included, and keeps the known
+     result; an expired claim is taken over and that request refuses; a late manual sync against the automatic one
+     and the inverse; the no-change and `up_to_date` paths don't touch the generation.
+   - **TO-F2a, one bindings document** (`league_sheet.py`, `sheet_tidy.py`, `demo.py`, `routes/admin.py`): `rows` and
+     `tab_rev` in the tab-bindings document, `bind_tab` in one update, every row writer carrying `(team, tab_rev)`,
+     consent on `tab_rev`, the migration, the F6 contract text in the Repository docstring and SPEC §3. Tests: the
+     migration (legacy `row_bindings` read, copied on first write, never deleted); a confirm after a rebind survives;
+     an Admin confirm validated before an unbind and rebind to the **same** team writes nothing; the sync lost-answer
+     path on an unbound tab writes nothing; legacy documents without `tab_rev`.
+   - **TO-F2b, arrange bindings** (`sheet_arrange.py`, `sheet_tidy.py`, `league_sheet.py`): one snapshot, every
+     final key checked, zero-edit consent in the same update (F2); once per tab with the displaced-entry delete (F3);
+     TO-4a's untested storage-error branches. Tests: both F2 probes; zero rebinds with a confirm at an unchanged final
+     key; the F3 order (sheet read first, bindings read last); the suppressed-save-then-unmatched drop is refused; the
+     left-the-roster test unchanged.
+   - **TO-F3, small fixes:** exact salaries in the arrange lost-answer check (F7); the generated property checks
+     position and team too (F8).
+   - **TO-R2** (narrow re-check of TO-F1 to TO-F3) names in its scope: the migration, crash takeover, a failed
+     release, and the same-team rebind.
 6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
    attempts, the flag), the log and banner.
    - Tests:
@@ -478,13 +522,27 @@ block merging PR #36, not only enabling.
 | # | Severity | Finding | Resolution (v3.3) |
 |---|---|---|---|
 | F1 | High | A stale arrange can undo a completed sync (a successful write deletes its attempt record), and the inverse. | §0.9 the write generation, every journaled write; TO-F1. |
-| F2 | High | Planning and rebinds use different binding reads; the read-back can't see a confirm at an unchanged final key. | §0.9 one snapshot per arrange, and every final key checked in the rebinds' conditional update; TO-F2. §5's TO-3c note corrected. |
-| F3 | Medium | A page holding an old stored sheet can restore a moved key. | §0.9 a player is bound once per tab; TO-F2. |
+| F2 | High | Planning and rebinds use different binding reads; the read-back can't see a confirm at an unchanged final key. | §0.9 one snapshot per arrange, and every final key checked in the rebinds' conditional update; TO-F2b. §5's TO-3c note corrected. |
+| F3 | Medium | A page holding an old stored sheet can restore a moved key. | §0.9 automatic saves bind a player once per tab; TO-F2b. |
 | F4 | Medium | The automatic sync's last check misses a new unresolved sync. | §0.9 the generation, and the automatic last check blocks on either kind; TO-F1. |
-| F5 | Medium | `bind_tab`'s two writes can erase a newer confirm; the sync lost-answer path can bind rows on an unbound tab. | §0.9 per-tab `tab_rev` and the `_rev` rule; TO-F2. |
-| F6 | Medium | Local JSON's conditional put is check-then-write. | §0.9 scoped: local JSON is the dev store (refused on Vercel, `factory.py:54-58`), single-writer by contract; TO-F2. |
-| F7 | Low | The arrange lost-answer check uses rounded salaries. | Exact salaries for arrange; sync unchanged; TO-F1. |
-| F8 | Low | The generated property checks only name and salary. | Position and team too; TO-F1. |
+| F5 | Medium | `bind_tab`'s two writes can erase a newer confirm; the sync lost-answer path can bind rows on an unbound tab. | §0.9 one bindings document (v3.4, after TO-S2 point 4; v3.3 had a per-row `_rev`); TO-F2a. |
+| F6 | Medium | Local JSON's conditional put is check-then-write. | §0.9 scoped: local JSON is the dev store (refused on Vercel, `factory.py:54-58`), single-writer by contract; TO-F2a. |
+| F7 | Low | The arrange lost-answer check uses rounded salaries. | Exact salaries for arrange; sync unchanged; TO-F3. |
+| F8 | Low | The generated property checks only name and salary. | Position and team too; TO-F3. |
+
+### TO-S2 (strategy check of v3.3 §0.9, quality-mgr, 2026-12-10, at `40528a9`): sound with changes, 5 points
+
+team-lead checked each against the code (`sheet_update.py:289-305, 459-509`; `sheet_auto.py:166-185`;
+`league_sheet.py:40-42, 172-201, 364-392, 434-458, 556-575`; `documents.py:24-40`; `routes/admin.py:460-476`;
+`sheet_tidy.py:46, 157-185`). All accepted; v3.4.
+
+| # | Severity | Point | Resolution (v3.4) |
+|---|---|---|---|
+| 1 | High | The generation has no owner: a manual sync that reads `G0` after another write's claim passes both checks while that write is in flight, or after its end bump fails (the blocker only warns a manual sync about a sync attempt). | §0.9 the generation's owner: claim, release, expiry takeover; a live claim or failed release blocks both kinds; warn-and-allow kept for a released unknown sync; one helper; G0 before the confirm's re-read; no-change paths untouched. TO-F1. |
+| 2 | Medium | Zero-edit consent is saved after the final-key check, in another update; same-player exception must name the planned player. | §0.9 the zero-edit consent save is in the final-key check's update (one document now); "the planned player". TO-F2b. |
+| 3 | Medium | A suppressed automatic save leaves a departed player's entry at the row's key, which can later prove a false drop. | §0.9 the displaced entry is deleted in the same update; the rule is worded as a constraint on automatic saves. TO-F2b. |
+| 4 | High | The `_rev` rule left a cleanup lag between two documents; writers must carry the revision they were validated under (Admin POST, a landed sync). | §0.9 one bindings document (the reviewer's first option): `bind_tab` drops rows in the same update; every row writer carries `(team, tab_rev)`; migration from the old document. TO-F2a. |
+| 5 | — | F6 needs one serialized writer for the whole file, in the contract and SPEC §3; coordinate both `write_update` paths; keep the no-change path, digest and wording. | §0.8 and §0.9 text. TO-F1, TO-F2a. |
 
 ## 5. Implementation notes
 
@@ -532,7 +590,7 @@ block merging PR #36, not only enabling.
 - **TO-4a (done, `6cb9b3b`), accepted by team-lead:** `services/sheet_tidy.py` (`preview_tidy`, `confirm_tidy`,
   `keep_in_order`, `consent_holds`, `withdraw_consent`).
   - Consent is one record, `arrange_consent` in the tab-bindings document, saved by one conditional update that
-    re-checks the binding. Its `binding_rev` is the document-wide counter for now; TO-F2 switches it to the tab's
+    re-checks the binding. Its `binding_rev` is the document-wide counter for now; TO-F2a switches it to the tab's
     `tab_rev` (§0.9).
   - The digest also covers the changes, refusals, payroll and problem, so a refused plan can't hash like a clean one.
   - Result codes (key on the code, never on `ok`): `binding_changed` and `consent_unsaved` (written, cells verified,
@@ -540,7 +598,7 @@ block merging PR #36, not only enabling.
   - A confirm whose re-read is already arranged returns `up_to_date` and saves no consent: TO-4b offers "Keep in
     order" there. `withdraw_consent` and `consent_holds` work with the flag off; the rest refuse.
   - The services take `spreadsheet_id` (TO-4b passes `LEAGUE_SHEET_ID`); only its hash is stored.
-  - Untested branches (TO-F2 adds tests): the storage-error branches of the consent save and `keep_in_order`, and
+  - Untested branches (TO-F2b adds tests): the storage-error branches of the consent save and `keep_in_order`, and
     `keep_in_order`'s consent update losing a race.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.

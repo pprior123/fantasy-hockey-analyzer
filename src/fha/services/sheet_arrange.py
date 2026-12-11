@@ -223,6 +223,7 @@ async def write_arrange(
         if why is not None:
             return _unverified(written, why)
         changes = tuple(f"{c.action} {c.name}" for c in plan.changes)
+        moved = sum(c.from_row != c.to_row for c in plan.changes)
 
         def unsaved(code: str, why: str) -> WriteResult:
             return WriteResult(
@@ -234,6 +235,7 @@ async def write_arrange(
                 applied="yes",
                 payroll=tab.payroll,
                 changes=changes,
+                moved=moved,
             )
 
         if before_rebind is not None and (code := await before_rebind(after)) is not None:
@@ -263,6 +265,7 @@ async def write_arrange(
             applied="yes",
             payroll=tab.payroll,
             changes=changes,
+            moved=moved,
         )
 
     async def send(check: BeforePost | None, on_send: Callable[[], None] | None) -> WriteResult:

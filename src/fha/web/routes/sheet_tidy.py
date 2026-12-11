@@ -169,7 +169,7 @@ async def tidy_confirm(
             svc.spreadsheet_id,
             expected,
         )
-        await record_manual_attempt_outcome(svc.repo, svc.clock, result)
+        await record_manual_attempt_outcome(svc.repo, svc.clock, result, "arrange")
     kind, text = outcome(result, "keep" if action == "keep" else "tidy")
     return _back_here(request, kind, text)
 

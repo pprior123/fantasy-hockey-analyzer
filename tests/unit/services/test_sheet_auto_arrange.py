@@ -1,0 +1,421 @@
+"""The automatic arrange (plan docs/plans/tab-order.md §0.7; TO-5): with consent
+to keep the tab in order, a check that roster sync has nothing to write for
+reads fresh and arranges the tab in the same check, journaled as an automatic
+``arrange``; synthetic sheets only."""
+
+import time
+from dataclasses import asdict, replace
+from typing import Any
+
+import pytest
+
+from fha.services import sheet_arrange
+from fha.services.documents import update_document
+from fha.services.free_agents import row_key
+from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, bind_tab, tab_rev
+from fha.services.sheet_auto import REASONS, AutoUpdate, auto_update, log_entries, set_enabled
+from fha.services.sheet_tidy import (
+    CONSENT,
+    Identity,
+    consent_holds,
+    spreadsheet_hash,
+    withdraw_consent,
+)
+from fha.services.sheet_update import (
+    GENERATION,
+    WRITE_ATTEMPTS,
+    WriteJournal,
+    prepare_update,
+)
+from fha.sources.league_sheet.models import ParsedSheet
+from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
+from fha.storage.repository import RepositoryError
+from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import confirm
+from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO
+from tests.unit.services.test_sheet_arrange_service import SYNCED
+from tests.unit.services.test_sheet_arrange_write import ARRANGED
+from tests.unit.services.test_sheet_auto import Setup, Sheet, setup
+from tests.unit.services.test_sheet_update_service import live
+
+SHEET = "spreadsheet-a"  # the configured LEAGUE_SHEET_ID, in these tests
+BEFORE = live(SYNCED, TAB_TWO)  # in sync with the roster, out of order
+IN_ORDER = live(ARRANGED, TAB_TWO)  # BEFORE as the arrange writes it
+MOVED = 2  # Andersen (row 2 to 4) and Wall (row 4 to 2); Knight and Oettinger are tidied in place
+
+
+@pytest.fixture(autouse=True)
+def arranging_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sheet_arrange, "ARRANGE_ENABLED", True)
+
+
+async def consented(stored: ParsedSheet = BEFORE, **kwargs: Any) -> Setup:
+    """The automatic set-up, with consent stored for Pinecone in ``stored``."""
+    app = await setup(stored, **{"bindings": {}, **kwargs})
+    tab = stored.tab("Pinecone")
+    assert tab is not None
+    assert tab.sheet_id is not None
+
+    def add(doc: dict[str, Any] | None) -> dict[str, Any]:
+        doc = doc or {}
+        identity = Identity(
+            spreadsheet_hash(SHEET),
+            "Pinecone",
+            tab.sheet_id,
+            ONE.team_key,
+            tab_rev(doc, "Pinecone"),
+        )
+        return {**doc, CONSENT: {**asdict(identity), "since": app.clock.now()}}
+
+    await update_document(app.repo, COLLECTION, TAB_BINDINGS, add)
+    assert await consent_holds(app.repo, SHEET, stored, "Pinecone", ONE.team_key)
+    return app
+
+
+async def run(
+    app: Setup, sheet: Sheet, writer: Any, spreadsheet_id: str | None = SHEET
+) -> AutoUpdate | None:
+    return await auto_update(
+        app.repo,
+        app.clock,
+        app.refresh,
+        sheet,
+        writer,
+        fetched_at=app.clock.now(),
+        started=time.monotonic(),
+        spreadsheet_id=spreadsheet_id,
+    )
+
+
+async def next_check(app: Setup) -> None:
+    """A newer saved generation: the next automatic check."""
+    app.clock.t += 60
+    await app.save_generation()
+
+
+def players(tab: s.TeamTab, *rows: s.Player | None) -> ParsedSheet:
+    return live(replace(tab, players=list(rows)), TAB_TWO)
+
+
+# ---------------------------------------------------------------- the arrange
+
+
+async def test_a_tab_in_sync_is_read_fresh_arranged_and_logged() -> None:
+    app = await consented()
+    sheet, writer = Sheet(BEFORE, BEFORE, IN_ORDER), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code, result.reason) == (
+        "arrange",
+        "written",
+        None,
+        "",
+    )
+    assert result.source == "auto"
+    assert result.moved == MOVED
+    assert len(writer.writes) == 1
+    assert writer.writes[0][0] == "Pinecone"
+    assert result.cells == len(writer.writes[0][1])
+    assert sheet.calls == 3  # the check's fresh read, the arrange's own, the read-back
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
+    assert await log_entries(app.repo) == [result]
+    # the next check finds it in order: one read for sync, one for the arrange, nothing written
+    await next_check(app)
+    again = Sheet(IN_ORDER, IN_ORDER)
+    assert await run(app, again, writer) is None
+    assert again.calls == 2
+    assert len(writer.writes) == 1
+
+
+async def test_the_arrange_takes_part_in_the_write_generation() -> None:
+    app = await consented()
+    await run(app, Sheet(BEFORE, BEFORE, IN_ORDER), FakeLeagueSheetWriter())
+    generation = await app.repo.get(COLLECTION, GENERATION)
+    assert generation == {"gen": 2}  # claimed, then released
+
+
+async def test_a_roster_change_syncs_first_and_the_arrange_comes_at_the_next_check() -> None:
+    gone = s.Player("Zed Nobody", "C", "TOR", 1_000_000)
+    stale = players(SYNCED, *SYNCED.players, gone)
+    synced = players(SYNCED, *SYNCED.players, None)
+    app = await consented(stale, bindings={row_key("Zed Nobody", "C"): "99"})
+    writer = FakeLeagueSheetWriter()
+    first = await run(app, Sheet(stale, stale, synced), writer)
+    assert first is not None
+    assert (first.kind, first.outcome, first.code) == ("sync", "written", None)
+    assert first.changes == ("drop Zed Nobody",)
+    assert len(writer.writes) == 1
+    await next_check(app)
+    ordered = players(ARRANGED, *ARRANGED.players, None)
+    second = await run(app, Sheet(synced, synced, ordered), writer)
+    assert second is not None
+    assert (second.kind, second.outcome, second.code) == ("arrange", "written", None)
+    assert len(writer.writes) == 2
+    assert [e.kind for e in await log_entries(app.repo)] == ["arrange", "sync"]
+
+
+async def test_a_sorted_stored_tab_whose_player_changed_nhl_team_is_reread_and_tidied() -> None:
+    app = await consented(IN_ORDER)
+    knight = replace(ONE.roster[0], player=replace(ONE.roster[0].player, nhl_team="NYR"))
+    app.yahoo_now(replace(ONE, roster=(knight, *ONE.roster[1:])), TWO)
+    stored = await prepare_update(app.repo, app.snap, IN_ORDER)
+    assert stored.plan is not None
+    assert stored.plan.changes == ()  # the stored sheet alone would end the check
+    traded = players(
+        ARRANGED, s.Player("Knight, Ada", "C", "NYR", 5_000_000), *ARRANGED.players[1:]
+    )
+    sheet, writer = Sheet(IN_ORDER, IN_ORDER, traded), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "written", None)
+    assert result.changes == ("tidy Knight, Ada",)
+    assert result.moved == 0
+    assert [(e.column, e.row, e.new) for e in writer.writes[0][1]] == [
+        (e.column, e.row, "NYR") for e in writer.writes[0][1]
+    ]
+    assert sheet.calls == 3
+
+
+# ---------------------------------------- without consent or the flag
+
+
+@pytest.mark.parametrize("why", ["no_consent", "flag_off", "no_spreadsheet", "other_sheet"])
+async def test_without_consent_or_the_flag_the_stored_sheet_still_ends_the_check(
+    why: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = await (setup(BEFORE, bindings={}) if why == "no_consent" else consented())
+    if why == "flag_off":
+        monkeypatch.setattr(sheet_arrange, "ARRANGE_ENABLED", False)
+    spreadsheet = {"no_spreadsheet": None, "other_sheet": "spreadsheet-b"}.get(why, SHEET)
+    sheet, writer = Sheet(), FakeLeagueSheetWriter()
+    assert await run(app, sheet, writer, spreadsheet) is None
+    assert sheet.calls == 0
+    assert writer.writes == []
+    assert await log_entries(app.repo) == []
+
+
+async def test_with_the_flag_off_a_fresh_read_with_consent_arranges_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = await consented()
+    monkeypatch.setattr(sheet_arrange, "ARRANGE_ENABLED", False)
+    await app.repo.put(
+        WRITE_ATTEMPTS, "old", {"at": 0.0, "deadline": 1.0, "source": "auto", "cells": 1}
+    )
+    sheet, writer = Sheet(BEFORE), FakeLeagueSheetWriter()
+    assert await run(app, sheet, writer) is None  # an expired attempt forces the fresh read
+    assert sheet.calls == 1
+    assert writer.writes == []
+
+
+async def test_a_refusal_with_consent_is_logged_and_no_arrange_is_tried() -> None:
+    capped = replace(
+        BEFORE, tabs=tuple(replace(t, cap=1) if t.name == "Pinecone" else t for t in BEFORE.tabs)
+    )
+    app = await consented(capped)
+    preview = await prepare_update(app.repo, app.snap, capped)
+    assert preview.plan is not None
+    assert preview.plan.refusals
+    assert preview.plan.changes == ()
+    sheet, writer = Sheet(capped), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("sync", "skipped", "refusal")
+    assert result.reason == preview.plan.refusals[0]
+    assert sheet.calls == 1  # no arrange read
+    assert writer.writes == []
+    assert await app.repo.get(COLLECTION, GENERATION) is None
+
+
+async def test_a_planner_refusal_is_a_logged_skip_once() -> None:
+    odd = players(SYNCED, *SYNCED.players[:3], s.Player("Cy Wall", "LW", "BOS", 1_000_000.5))
+    app = await consented(odd)
+    writer = FakeLeagueSheetWriter()
+    result = await run(app, Sheet(odd, odd), writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", "refusal")
+    assert "whole-dollar" in result.reason
+    assert writer.writes == []
+    await next_check(app)
+    await run(app, Sheet(odd, odd), writer)
+    assert await log_entries(app.repo) == [result]  # a repeated skip is logged once
+
+
+# ---------------------------------------------------------------- the re-checks
+
+
+@pytest.mark.parametrize("kind", ["sync", "arrange"])
+async def test_an_unresolved_attempt_of_either_kind_blocks(kind: Any) -> None:
+    app = await consented()
+    await WriteJournal(app.repo, "manual", kind).record("other", app.clock.now(), 4)
+    sheet, writer = Sheet(), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert (result.outcome, result.code) == ("skipped", "earlier_unknown")
+    assert sheet.calls == 0
+    assert writer.writes == []
+
+
+async def withdraw(app: Setup) -> None:
+    assert await withdraw_consent(app.repo)
+
+
+async def rebind(app: Setup) -> None:
+    await bind_tab(app.repo, "Pinecone", None)
+    await bind_tab(app.repo, "Pinecone", ONE.team_key)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ("consent", "consent_off"),
+        ("rebind", "consent_off"),
+        ("flag", "arrange_off"),
+        ("attempt", "earlier_unknown"),
+        ("switch", "switched_off"),
+    ],
+)
+@pytest.mark.parametrize("when", ["plan", "send"])
+async def test_a_change_mid_check_stops_the_write(
+    change: str, code: str, when: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between the arrange's read and its plan's check (``before_write``), or between
+    that check and the send (the last callback)."""
+    app = await consented()
+
+    async def happen() -> None:
+        if change == "consent":
+            await withdraw(app)
+        elif change == "rebind":
+            await rebind(app)
+        elif change == "flag":
+            monkeypatch.setattr(sheet_arrange, "ARRANGE_ENABLED", False)
+        elif change == "attempt":
+            await WriteJournal(app.repo, "manual", "sync").record("other", app.clock.now(), 4)
+        else:
+            await set_enabled(app.repo, False)
+
+    class DuringRead(Sheet):
+        async def fetch(self) -> ParsedSheet:
+            if self.calls == 1 and when == "plan":
+                await happen()
+            return await super().fetch()
+
+    class BeforeSend(FakeLeagueSheetWriter):
+        async def write(self, tab: Any, edits: Any, **kwargs: Any) -> None:
+            if when == "send":
+                await happen()
+            await super().write(tab, edits, **kwargs)
+
+    writer = BeforeSend()
+    result = await run(app, DuringRead(BEFORE, BEFORE, IN_ORDER), writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", code)
+    assert result.reason == REASONS[code]
+    assert writer.writes == []
+    assert set(await app.repo.all(WRITE_ATTEMPTS)) == ({"other"} if change == "attempt" else set())
+
+
+async def test_a_generation_moved_between_the_arrange_read_and_its_claim_sends_nothing() -> None:
+    app = await consented()
+
+    class AnotherWrite(Sheet):
+        async def fetch(self) -> ParsedSheet:
+            if self.calls == 1:  # the arrange's read, after its G0
+                await update_document(
+                    app.repo,
+                    COLLECTION,
+                    GENERATION,
+                    lambda d: {"gen": (d or {"gen": 0})["gen"] + 1},
+                )
+            return await super().fetch()
+
+    writer = FakeLeagueSheetWriter()
+    result = await run(app, AnotherWrite(BEFORE, BEFORE), writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == (
+        "arrange",
+        "skipped",
+        "generation_changed",
+    )
+    assert result.reason == "the tab changed since it was read"
+    assert writer.writes == []
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
+
+
+@pytest.mark.parametrize(
+    ("change", "code"), [("confirm", "ordering_unverified"), ("rebind", "binding_changed")]
+)
+async def test_a_binding_changed_during_the_write_is_written_but_not_confirmed(
+    change: str, code: str
+) -> None:
+    app = await consented()
+
+    class ThenChange(FakeLeagueSheetWriter):
+        async def write(self, tab: Any, edits: Any, **kwargs: Any) -> None:
+            await super().write(tab, edits, **kwargs)
+            if change == "confirm":  # another player confirmed at Knight's final key
+                await confirm(app.repo, "Pinecone", row_key("Knight, Ada", "C"), "5")
+            else:
+                await rebind(app)
+
+    result = await run(app, Sheet(BEFORE, BEFORE, IN_ORDER), ThenChange())
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "written", code)
+    assert result.reason == REASONS[code]
+    assert result.reason.startswith("the order was written but not confirmed: ")
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
+    assert (await log_entries(app.repo))[0].kind == "arrange"
+
+
+def test_arrange_codes_have_their_own_wording() -> None:
+    for code in ("arrange_off", "consent_off", "ordering_unverified", "binding_changed"):
+        assert REASONS[code] != "the tab couldn't be prepared for writing"
+
+
+async def test_the_team_key_of_a_missing_team_never_arranges() -> None:
+    app = await consented()
+    app.yahoo_now(TWO)  # my team is gone from the fresh rosters: a problem, as today
+    sheet, writer = Sheet(BEFORE), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert result.kind == "sync"
+    assert result.outcome == "skipped"
+    assert writer.writes == []
+
+
+@pytest.mark.parametrize("sheet_id", [None, 99])
+async def test_a_tab_recreated_between_the_two_reads_voids_consent(sheet_id: int | None) -> None:
+    """The arrange's own read finds Pinecone with another Google tab ID (or none)."""
+    app = await consented()
+    recreated = replace(
+        BEFORE,
+        tabs=tuple(
+            replace(t, sheet_id=sheet_id) if t.name == "Pinecone" else t for t in BEFORE.tabs
+        ),
+    )
+    writer = FakeLeagueSheetWriter()
+    result = await run(app, Sheet(BEFORE, recreated), writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", "consent_off")
+    assert writer.writes == []
+
+
+async def test_a_storage_failure_in_the_last_check_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = await consented()
+
+    class StorageDown(FakeLeagueSheetWriter):
+        async def write(self, tab: Any, edits: Any, **kwargs: Any) -> None:
+            async def down(*args: Any) -> Any:
+                raise RepositoryError("down")
+
+            monkeypatch.setattr(app.repo, "get", down)
+            await super().write(tab, edits, **kwargs)
+
+    writer = StorageDown()
+    result = await run(app, Sheet(BEFORE, BEFORE), writer)
+    assert result is not None
+    assert (result.kind, result.code) == ("arrange", "storage_failed")
+    assert writer.writes == []

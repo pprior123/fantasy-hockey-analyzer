@@ -275,6 +275,9 @@ BLOCKED = {
     "write_interrupted": "an earlier write was interrupted: try again",
     "generation_changed": "the tab changed since it was read",
 }
+# A last-check code that means the write was refused, not that it failed: the
+# saved generation or the switch, and for an automatic arrange the flag and consent.
+REFUSED_BEFORE_POST = ("superseded", "switched_off", "arrange_off", "consent_off")
 # The write generation (plan tab-order §0.9): {"gen", "owner", "deadline"}. Every
 # journaled write reads ``gen`` (G0) just before the fresh sheet read it plans from,
 # claims it when recording its attempt, and releases it after sending; so a plan is
@@ -434,6 +437,7 @@ class WriteResult:
     # The write generation's claim couldn't be released: every write waits for its
     # deadline (plan tab-order §0.9).
     release_failed: bool = False
+    moved: int = 0  # an arrange's players whose row changed
 
     @property
     def ok(self) -> bool:
@@ -715,7 +719,7 @@ async def _write_and_verify(
             return _storage_failed()
         if e.code in BLOCKED:
             return WriteResult("refused", f"Nothing was written: {BLOCKED[e.code]}.", e.code)
-        kind: WriteKind = "refused" if e.code in ("superseded", "switched_off") else "rejected"
+        kind: WriteKind = "refused" if e.code in REFUSED_BEFORE_POST else "rejected"
         return WriteResult(kind, f"The write failed and nothing was changed ({e}).", e.code)
     except LeagueSheetError as e:
         return WriteResult(

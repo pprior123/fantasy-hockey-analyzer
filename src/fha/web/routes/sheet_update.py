@@ -216,6 +216,7 @@ async def sheet_auto_update(request: Request) -> HTMLResponse:
         svc.sheet_writer,
         fetched_at=fetched_at,
         started=started,
+        spreadsheet_id=svc.spreadsheet_id,
     )
     if result is None:
         return HTMLResponse("")

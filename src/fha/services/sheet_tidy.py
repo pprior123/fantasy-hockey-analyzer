@@ -11,7 +11,8 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
 - ``keep_in_order`` (a tab already in order): the same re-read and digest, then
   consent, with no Google write, in the same update that checks every final
   key (plan tab-order §0.9, F2): no confirm can land between the two.
-- ``consent_holds``, ``consent_stored`` and ``withdraw_consent``.
+- ``consent_holds``, ``consent_stored`` and ``withdraw_consent``; ``consent_for`` and
+  ``identity_holds`` for the automatic arrange (``sheet_auto``, §0.7).
 
 Consent lives in the tab-bindings document beside the tab's ``tab_rev``, so it
 is saved by one compare-and-set that also checks the binding it was given for:
@@ -177,6 +178,30 @@ def _with_consent(identity: Identity, since: float) -> BindingsChange:
     return add
 
 
+async def consent_for(
+    repo: Repository, spreadsheet_id: str, update: ArrangeUpdate
+) -> Identity | None:
+    """The plan's identities, if consent is stored for exactly them and the tab is
+    still bound as in the plan's snapshot (the automatic arrange's check, §0.7);
+    else None."""
+    identity = _update_identity(spreadsheet_id, update)
+    if identity is None:
+        return None
+    doc = await _bindings_doc(repo)
+    if _stored(doc) != identity or not holds(doc, identity.tab, update.sync.binding):
+        return None
+    return identity
+
+
+async def identity_holds(
+    repo: Repository, spreadsheet_id: str, sheet: ParsedSheet, identity: Identity
+) -> bool:
+    """``identity`` still holds now, with the Google tab ID from ``sheet`` (a read
+    taken after the write): the last word before the rebinds are persisted."""
+    doc = await _bindings_doc(repo)
+    return _identity(doc, spreadsheet_id, sheet, identity.tab, identity.team_key) == identity
+
+
 async def consent_stored(repo: Repository) -> bool:
     """A consent record is stored, whether or not it still holds (Admin's switch)."""
     return CONSENT in await _bindings_doc(repo)
@@ -260,13 +285,8 @@ async def confirm_tidy(
 
     async def before_rebind(after: ParsedSheet) -> str | None:
         # consent's identities, re-checked on the read-back before the rebinds persist
-        doc = await _bindings_doc(repo)
-        now = (
-            None
-            if checked is None
-            else _identity(doc, spreadsheet_id, after, checked.tab, checked.team_key)
-        )
-        return None if now is not None and now == checked else "binding_changed"
+        held = checked is not None and await identity_holds(repo, spreadsheet_id, after, checked)
+        return None if held else "binding_changed"
 
     def also(doc: dict[str, Any]) -> dict[str, Any]:
         # the rebinds' update runs only after before_write passed, so checked is set

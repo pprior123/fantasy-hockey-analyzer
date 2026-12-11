@@ -26,7 +26,13 @@ from fha.services.league_sheet import load_league_sheet, read_league_sheet
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as CONFIG
 from fha.services.sheet_arrange import ArrangeUpdate, write_arrange
-from fha.services.sheet_tidy import Identity, consent_for, consent_holds, identity_holds
+from fha.services.sheet_tidy import (
+    Identity,
+    consent_for,
+    consent_holds,
+    consent_may_hold,
+    identity_holds,
+)
 from fha.services.sheet_update import (
     BLOCKED,
     WRITE_ATTEMPTS,
@@ -365,14 +371,19 @@ async def _update_from(
     def skipped(code: str, refusal: str | None = None) -> AutoUpdate:
         return AutoUpdate(clock.now(), "skipped", code, _reason(code, refusal, ()))
 
-    async def keeping(sheet: ParsedSheet, tab: ParsedTab | None) -> str | None:
-        return await _keeping(repo, spreadsheet_id, snapshot, sheet, tab)
+    async def keeping(
+        sheet: ParsedSheet, tab: ParsedTab | None, *, stored: bool = False
+    ) -> str | None:
+        return await _keeping(repo, spreadsheet_id, snapshot, sheet, tab, stored=stored)
 
     async def arrange(spreadsheet: str) -> AutoUpdate | None:
         return await _arrange(
             repo, clock, refresh, source, writer, snapshot, spreadsheet, fetched_at, started
         )
 
+    # the stored copy has no Google tab ID (an Admin upload's) and the other
+    # identities hold: the fresh read settles consent (TO-R4 finding 3)
+    unproven: str | None = None
     if not attempts:
         stored = await load_league_sheet(repo)
         if stored is None:
@@ -383,10 +394,11 @@ async def _update_from(
             if preview.problem_code is not None:
                 return skipped(preview.problem_code)
             # no cached "already arranged": with consent, every check reads fresh (§0.7)
-            if (preview.plan is None or not preview.plan.changes) and (
-                await keeping(sheet, preview.tab) is None
-            ):
-                return None
+            if preview.plan is None or not preview.plan.changes:
+                if (hoped := await keeping(sheet, preview.tab, stored=True)) is None:
+                    return None
+                if preview.tab is not None and preview.tab.sheet_id is None:
+                    unproven = hoped
     try:
         sheet = await read_league_sheet(repo, source, clock)
     except LeagueSheetError:
@@ -408,7 +420,9 @@ async def _update_from(
             return skipped("refusal", preview.plan.refusals[0])
         return await arrange(spreadsheet)
     if not preview.plan.changes:
-        return None
+        # consent was hoped for but not proven: the arrange's own check reports
+        # it (consent_off for a recreated tab) and sends nothing
+        return None if unproven is None or preview.plan.refusals else await arrange(unproven)
     if preview.plan.refusals:
         return skipped("refusal", preview.plan.refusals[0])
     if not preview.plan.edits:
@@ -473,14 +487,17 @@ async def _keeping(
     snapshot: LeagueSnapshot,
     sheet: ParsedSheet,
     tab: ParsedTab | None,
+    *,
+    stored: bool = False,
 ) -> str | None:
     """The spreadsheet ID, if arranging is on and consent holds for the owner's tab
-    in ``sheet``; else None. The flag is read first, with no I/O: while it is off
-    nothing else is checked."""
+    in ``sheet`` (may hold, for a ``stored`` copy: ``consent_may_hold``); else None.
+    The flag is read first, with no I/O: while it is off nothing else is checked."""
     mine = snapshot.my_team
     if not sheet_tidy.enabled() or spreadsheet_id is None or tab is None or mine is None:
         return None
-    held = await consent_holds(repo, spreadsheet_id, sheet, tab.name, mine.team_key)
+    check = consent_may_hold if stored else consent_holds
+    held = await check(repo, spreadsheet_id, sheet, tab.name, mine.team_key)
     return spreadsheet_id if held else None
 
 

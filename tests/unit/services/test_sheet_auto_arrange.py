@@ -12,7 +12,13 @@ import pytest
 from fha.services import sheet_arrange
 from fha.services.documents import update_document
 from fha.services.free_agents import row_key
-from fha.services.league_sheet import COLLECTION, TAB_BINDINGS, bind_tab, tab_rev
+from fha.services.league_sheet import (
+    COLLECTION,
+    TAB_BINDINGS,
+    bind_tab,
+    read_league_sheet,
+    tab_rev,
+)
 from fha.services.sheet_auto import REASONS, AutoUpdate, auto_update, log_entries, set_enabled
 from fha.services.sheet_tidy import (
     CONSENT,
@@ -406,19 +412,14 @@ async def test_a_binding_changed_during_the_write_is_written_but_not_confirmed(
     assert (await log_entries(app.repo))[0].kind == "arrange"
 
 
-def test_arrange_codes_have_their_own_wording() -> None:
-    for code in ("arrange_off", "consent_off", "ordering_unverified", "binding_changed"):
-        assert REASONS[code] != "the tab couldn't be prepared for writing"
-
-
 async def test_the_team_key_of_a_missing_team_never_arranges() -> None:
     app = await consented()
     app.yahoo_now(TWO)  # my team is gone from the fresh rosters: a problem, as today
     sheet, writer = Sheet(BEFORE), FakeLeagueSheetWriter()
     result = await run(app, sheet, writer)
     assert result is not None
-    assert result.kind == "sync"
-    assert result.outcome == "skipped"
+    assert (result.kind, result.outcome, result.code) == ("sync", "skipped", "problem_no_team")
+    assert sheet.calls == 0  # refused on the stored copy, before any consent check
     assert writer.writes == []
 
 
@@ -436,6 +437,60 @@ async def test_a_tab_recreated_between_the_two_reads_voids_consent(sheet_id: int
     result = await run(app, Sheet(BEFORE, recreated), writer)
     assert result is not None
     assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", "consent_off")
+    assert writer.writes == []
+
+
+def with_tab_ids(sheet: ParsedSheet, sheet_id: int | None) -> ParsedSheet:
+    """``sheet`` with every tab's Google tab ID set to ``sheet_id``."""
+    return replace(sheet, tabs=tuple(replace(t, sheet_id=sheet_id) for t in sheet.tabs))
+
+
+UPLOAD = with_tab_ids(BEFORE, None)  # BEFORE as an Admin .xlsx upload stores it
+
+
+async def store_upload(app: Setup) -> None:
+    """Replace the stored sheet with an upload-shaped copy, fresh and in sync."""
+    await read_league_sheet(app.repo, Sheet(UPLOAD), app.clock)
+
+
+async def test_an_uploaded_copy_with_live_consent_reads_fresh_and_arranges() -> None:
+    """TO-R4 finding 3: the stored copy has no tab IDs, so it can't void consent."""
+    app = await consented()
+    await store_upload(app)
+    sheet, writer = Sheet(BEFORE, BEFORE, IN_ORDER), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "written", None)
+    assert result.moved == MOVED
+    assert len(writer.writes) == 1
+    assert sheet.calls == 3  # the check's fresh read, the arrange's own, the read-back
+
+
+async def test_an_uploaded_copy_of_a_recreated_tab_reads_fresh_and_sends_nothing() -> None:
+    """The live tab has a new Google tab ID: the fresh read voids consent."""
+    app = await consented()
+    await store_upload(app)
+    recreated = with_tab_ids(BEFORE, 99)
+    sheet, writer = Sheet(recreated, recreated), FakeLeagueSheetWriter()
+    result = await run(app, sheet, writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", "consent_off")
+    assert writer.writes == []
+    assert sheet.calls == 2  # the check's fresh read and the arrange's own
+    assert await consent_holds(app.repo, SHEET, BEFORE, "Pinecone", ONE.team_key)  # still stored
+
+
+@pytest.mark.parametrize("why", ["no_consent", "rebound"])
+async def test_an_uploaded_copy_without_consent_ends_the_check(why: str) -> None:
+    """No consent, or consent for another binding: zero Google reads, as before."""
+    app = await (setup(BEFORE, bindings={}) if why == "no_consent" else consented())
+    if why == "rebound":  # Pinecone unbound and bound again: a new tab_rev
+        await bind_tab(app.repo, "Pinecone", None)
+        await bind_tab(app.repo, "Pinecone", ONE.team_key)
+    await store_upload(app)
+    sheet, writer = Sheet(), FakeLeagueSheetWriter()
+    assert await run(app, sheet, writer) is None
+    assert sheet.calls == 0
     assert writer.writes == []
 
 

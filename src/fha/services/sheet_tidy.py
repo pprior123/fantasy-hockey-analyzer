@@ -11,7 +11,8 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
 - ``keep_in_order`` (a tab already in order): the same re-read and digest, then
   consent, with no Google write, in the same update that checks every final
   key (plan tab-order §0.9, F2): no confirm can land between the two.
-- ``consent_holds``, ``consent_stored`` and ``withdraw_consent``; ``consent_for`` and
+- ``consent_holds``, ``consent_held`` (Admin's, on its snapshot), ``consent_may_hold``
+  (a stored copy's) and ``withdraw_consent``; ``consent_for`` and
   ``identity_holds`` for the automatic arrange (``sheet_auto``, §0.7).
 
 Consent lives in the tab-bindings document beside the tab's ``tab_rev``, so it
@@ -40,8 +41,10 @@ from fha.services.clock import Clock
 from fha.services.documents import update_document
 from fha.services.league_sheet import (
     COLLECTION,
+    CONSENT,
     CONSENT_REV,
     TAB_BINDINGS,
+    Bindings,
     holds,
     move_row_bindings,
     tab_rev,
@@ -62,7 +65,6 @@ from fha.storage.repository import Repository, RepositoryError
 
 log = logging.getLogger(__name__)
 
-CONSENT = "arrange_consent"  # a field of the tab-bindings document
 DISABLED = "ordering isn't enabled yet"
 CHANGED = "the tab or your roster changed since the preview. Check the new preview."
 WITHDRAWN = "Keep my tab in order was turned off meanwhile, so it stays off"
@@ -128,20 +130,24 @@ def _identity(
 ) -> Identity | None:
     """The identities as they hold now, or None when the tab isn't bound to
     ``team_key`` or has no Google tab ID in ``sheet``."""
+    bound = doc.get("entries", {}).get(tab)
+    return _identity_of(bound, tab_rev(doc, tab), spreadsheet_id, sheet, tab, team_key)
+
+
+def _identity_of(
+    bound: str | None, rev: int, spreadsheet_id: str, sheet: ParsedSheet, tab: str, team_key: str
+) -> Identity | None:
     found = next((t for t in sheet.tabs if t.name == tab), None)
-    if found is None or found.sheet_id is None or doc.get("entries", {}).get(tab) != team_key:
+    if found is None or found.sheet_id is None or bound != team_key:
         return None
-    return Identity(
-        spreadsheet_hash(spreadsheet_id),
-        tab,
-        found.sheet_id,
-        team_key,
-        tab_rev(doc, tab),
-    )
+    return Identity(spreadsheet_hash(spreadsheet_id), tab, found.sheet_id, team_key, rev)
 
 
 def _stored(doc: dict[str, Any]) -> Identity | None:
-    consent = doc.get(CONSENT)
+    return _record(doc.get(CONSENT))
+
+
+def _record(consent: dict[str, Any] | None) -> Identity | None:
     if consent is None:
         return None
     return Identity(
@@ -174,6 +180,36 @@ async def consent_holds(
     doc = await _bindings_doc(repo)
     now = _identity(doc, spreadsheet_id, sheet, tab, team_key)
     return now is not None and _stored(doc) == now
+
+
+def consent_held(
+    bindings: Bindings, spreadsheet_id: str, sheet: ParsedSheet, tab: str, team_key: str
+) -> bool:
+    """``consent_holds`` on a bindings snapshot already read (Admin's): no I/O."""
+    bound, rev = bindings.tabs.get(tab), bindings.tab_rev.get(tab, 0)
+    now = _identity_of(bound, rev, spreadsheet_id, sheet, tab, team_key)
+    return now is not None and _record(bindings.consent) == now
+
+
+async def consent_may_hold(
+    repo: Repository, spreadsheet_id: str, sheet: ParsedSheet, tab: str, team_key: str
+) -> bool:
+    """``consent_holds``, for a stored copy of the sheet. A copy whose tab has no
+    Google tab ID (an Admin ``.xlsx`` upload's) can neither prove nor void consent:
+    then the other identities decide (the spreadsheet, the binding's tab, team and
+    ``tab_rev``), and a fresh read must check the tab ID before any batch (TO-R4
+    finding 3)."""
+    found = next((t for t in sheet.tabs if t.name == tab), None)
+    if found is None or found.sheet_id is not None:
+        return await consent_holds(repo, spreadsheet_id, sheet, tab, team_key)
+    doc = await _bindings_doc(repo)
+    stored = _stored(doc)
+    if stored is None or doc.get("entries", {}).get(tab) != team_key:
+        return False
+    hoped = Identity(
+        spreadsheet_hash(spreadsheet_id), tab, stored.sheet_id, team_key, tab_rev(doc, tab)
+    )
+    return stored == hoped
 
 
 class _Consent:
@@ -217,11 +253,6 @@ async def identity_holds(
     taken after the write): the last word before the rebinds are persisted."""
     doc = await _bindings_doc(repo)
     return _identity(doc, spreadsheet_id, sheet, identity.tab, identity.team_key) == identity
-
-
-async def consent_stored(repo: Repository) -> bool:
-    """A consent record is stored, whether or not it still holds (Admin's switch)."""
-    return CONSENT in await _bindings_doc(repo)
 
 
 async def withdraw_consent(repo: Repository) -> bool:

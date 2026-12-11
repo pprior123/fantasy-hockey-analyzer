@@ -3,6 +3,7 @@ TO-5): the banner and the Admin log for an ordering write, keyed on the result
 code, and the Tidy confirm's outcome kept when its attempt couldn't be cleared."""
 
 import asyncio
+import re
 from html import unescape
 from typing import Any
 
@@ -75,6 +76,17 @@ def fake_result(monkeypatch: pytest.MonkeyPatch, result: AutoUpdate) -> dict[str
             True,
         ),
         (
+            AutoUpdate(T0, "written", None, "", kind="arrange", moved=0, cells=3),
+            "Tidied your tab (3 cells).",  # tidy-only: no player's row changed
+            True,
+        ),
+        (
+            AutoUpdate(T0, "skipped", "consent_off", REASONS["consent_off"], kind="arrange"),
+            "Your tab wasn't ordered automatically: Keep my tab in order was switched off "
+            "or no longer holds for your tab.",
+            False,
+        ),
+        (
             AutoUpdate(
                 T0,
                 "written",
@@ -109,6 +121,8 @@ def test_the_banner_keys_on_the_arrange_code_never_on_the_outcome_alone(
     text = unescape(response.text)
     assert says in text
     assert "Your tab was updated" not in text
+    if not result.moved:
+        assert "moved" not in text  # a tidy-only write never says "0 rows moved"
     assert ('class="admin-flash good"' in text) is good
     assert seen["spreadsheet_id"] == SHEET_ID  # the route passes LEAGUE_SHEET_ID through
     assert SHEET_ID not in text
@@ -157,3 +171,21 @@ def test_an_uncleared_tidy_confirm_keeps_its_outcome_as_an_ordering_write() -> N
         None,
     )
     assert saved["moved"] == 2
+
+
+def test_the_admin_log_says_a_tidy_only_write_and_a_consent_off_skip() -> None:
+    """The owner's wording, through the log: a written arrange that moved no
+    player's row was a tidy; consent-off says why nothing was ordered."""
+    svc, _ = writable(mine_tab())
+    c = browser(svc)
+    tidied = AutoUpdate(T0 - 2, "written", None, "", kind="arrange", moved=0, cells=3)
+    asyncio.run(_record_log(svc.repo, tidied))
+    off = AutoUpdate(T0 - 1, "skipped", "consent_off", REASONS["consent_off"], kind="arrange")
+    asyncio.run(_record_log(svc.repo, off))
+    shown = " ".join(re.sub(r"<[^>]+>", " ", unescape(c.get("/admin").text)).split())
+    assert "Written just now · ordering write · Tidied your tab (3 cells)" in shown
+    assert (
+        "Skipped just now · ordering write · "
+        "Keep my tab in order was switched off or no longer holds for your tab"
+    ) in shown
+    assert "rows moved" not in shown

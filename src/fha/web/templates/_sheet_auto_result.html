@@ -1,7 +1,7 @@
 <div class="page">
   <p class="admin-flash {{ 'good' if result.outcome == 'written' and (result.kind != 'arrange' or result.code is none) else 'error' }}" role="status">
     {% if result.kind == 'arrange' and result.outcome == 'written' and result.code is none %}
-    Ordered your tab: {{ result.moved }} {{ 'row' if result.moved == 1 else 'rows' }} moved ({{ result.cells }} {{ 'cell' if result.cells == 1 else 'cells' }}).
+    {% if result.moved %}Ordered your tab: {{ result.moved }} {{ 'row' if result.moved == 1 else 'rows' }} moved{% else %}Tidied your tab{% endif %} ({{ result.cells }} {{ 'cell' if result.cells == 1 else 'cells' }}).
     <a href="/admin#automatic-updates">Log</a>
     {% elif result.kind == 'arrange' and result.outcome == 'written' %}
     Your tab: {{ result.reason }}.

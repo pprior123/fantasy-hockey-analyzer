@@ -186,6 +186,46 @@ def test_a_change_between_preview_and_confirm_is_refused() -> None:
     assert consent(svc) is None
 
 
+def test_the_confirm_reads_yahoo_fresh_even_with_a_warm_cache() -> None:
+    """TO-R4 finding 6: Yahoo fails only after the preview, and no page sees it
+    before the POST: the confirm's own forced fetch finds it and writes nothing."""
+    from fha.services.refresh import RefreshService
+
+    class Down:
+        async def fetch_snapshot(self, *, last_season: bool = True) -> Any:
+            raise RuntimeError("Yahoo is down")
+
+    svc, sheet = live(tidy_tab())
+    c = client(svc)
+    html = c.get(PAGE).text  # the preview's forced fetch warms the cache
+    svc.refresh = RefreshService(Down(), svc.repo, svc.clock)  # type: ignore[arg-type]
+    after = confirm(c, html).text
+    assert "Nothing was written: your Yahoo roster couldn&#39;t be checked" in after
+    assert sheet.writes == 0
+    assert consent(svc) is None
+
+
+def test_a_refused_confirm_leaves_the_roster_to_the_automatic_check() -> None:
+    """The confirm doesn't mark its fresh roster checked: a normal page still
+    dispatches the automatic check for the saved generation."""
+    from fha.services.refresh import load_cached
+    from fha.services.sheet_auto import checked_generation
+
+    svc, sheet = live(tidy_tab())
+    asyncio.run(set_enabled(svc.repo, True))  # Auto-update my tab on
+    c = browser(svc)
+    html = c.get(PAGE).text
+    other = tidy_tab()  # the owner swapped two more rows meanwhile
+    other.players = [*other.players[:1], other.players[2], other.players[1], *other.players[3:]]
+    sheet.tabs = list(s.grid(other))
+    after = confirm(c, html).text
+    assert "Nothing was written: the tab or your roster changed since the preview." in after
+    saved = asyncio.run(load_cached(svc.repo))
+    assert saved is not None
+    assert asyncio.run(checked_generation(svc.repo)) != saved.fetched_at
+    assert trigger(c.get("/players").text) == saved.fetched_at
+
+
 def test_a_confirm_on_a_tab_since_put_in_order_offers_keep_in_order() -> None:
     svc, sheet = live(tidy_tab())
     c = client(svc)
@@ -412,6 +452,29 @@ def test_the_switch_withdraws_with_arranging_off(monkeypatch: pytest.MonkeyPatch
     response = c.post(f"{PAGE}/consent", headers=ORIGIN, follow_redirects=True)
     assert "Keep my tab in order is off." in response.text
     assert consent(svc) is None
+
+
+def test_admin_derives_the_switch_from_its_own_bindings_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TO-R4 finding 5: the switch comes from the bindings snapshot Admin already
+    reads, so a failure in sheet_tidy's own read of that document (the old
+    consent-only lookup) can't take Admin down, with arranging off."""
+    from fha.services import sheet_tidy
+
+    svc, c = kept()
+    monkeypatch.setattr(sheet_arrange, "ARRANGE_ENABLED", False)
+
+    async def down(*args: Any) -> Any:
+        raise RepositoryError("down")
+
+    monkeypatch.setattr(sheet_tidy, "_bindings_doc", down)
+    response = c.get("/admin")
+    assert response.status_code == 200
+    assert 'Keep my tab in order: <strong class="good">on</strong>' in response.text
+    assert 'action="/admin/sheet/tidy/consent"' in response.text
+    svc.spreadsheet_id = "Qqanother-spreadsheet"  # and on hold still shows, from the snapshot
+    assert "Keep my tab in order: <strong>on hold</strong>" in c.get("/admin").text
 
 
 def test_consent_that_no_longer_holds_shows_as_on_hold() -> None:

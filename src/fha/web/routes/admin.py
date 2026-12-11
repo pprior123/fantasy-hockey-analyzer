@@ -49,6 +49,7 @@ from fha.services.free_agents import (
     unbind,
 )
 from fha.services.league_sheet import (
+    Bindings,
     LeagueSheetServiceError,
     bind_tab,
     confirm_row,
@@ -56,6 +57,9 @@ from fha.services.league_sheet import (
     load_tab_bindings,
     read_league_sheet,
     suggest_bindings,
+)
+from fha.services.league_sheet import (
+    load_bindings as load_sheet_bindings,
 )
 from fha.services.match_review import (
     TabReview,
@@ -68,7 +72,7 @@ from fha.services.match_review import (
 )
 from fha.services.settings import SettingsError, load_rating_settings, save_rating_settings
 from fha.services.sheet_auto import enabled, log_entries, set_enabled
-from fha.services.sheet_tidy import consent_holds, consent_stored
+from fha.services.sheet_tidy import consent_held
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.source import XlsxLeagueSheet
 from fha.sources.puckpedia import SalaryCsvError, parse_salary_csv
@@ -237,7 +241,8 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
         data_error = "the stored rating settings are invalid"
     stored = await load_league_sheet(svc.repo)
     sheet, read_at = stored if stored else (None, None)
-    tab_bindings = await load_tab_bindings(svc.repo)
+    snapshot = await load_sheet_bindings(svc.repo)  # one read: tabs and consent
+    tab_bindings = snapshot.tabs
     aliases = await load_aliases(svc.repo)
     teams = data.view.snapshot.teams if data else ()
     suggestions = suggest_bindings(sheet, teams, aliases) if sheet and data else {}
@@ -255,7 +260,7 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
     if auto_writing and auto_enabled is None:
         auto_enabled = await enabled(svc.repo)
     my_team_key = next((t.team_key for t in teams if t.is_mine), None)
-    tidy = await _tidy_state(svc, sheet, tab_bindings, my_team_key)
+    tidy = _tidy_state(svc, sheet, snapshot, my_team_key)
     auto_log = None
     if auto_writing:
         try:
@@ -307,13 +312,14 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
     )
 
 
-async def _tidy_state(
-    svc: Services, sheet: Any, tab_bindings: dict[str, str], team_key: str | None
+def _tidy_state(
+    svc: Services, sheet: Any, bindings: Bindings, team_key: str | None
 ) -> dict[str, bool]:
     """Tidy my tab's link and the "Keep my tab in order" switch (plan tab-order §0.5,
-    §0.6). The link needs arranging enabled, writing on and the live sheet. The
-    switch shows while a consent record is stored, the flag off included, since it
-    only turns consent off; ``consent_on``: it still holds for the stored sheet."""
+        §0.6). The link needs arranging enabled, writing on and the live sheet. The
+        switch shows while a consent record is stored, the flag off included, since it
+        only turns consent off; ``consent_on``: it still holds for the stored sheet. Both
+    come from the page's one bindings snapshot: no read of their own (TO-R4 finding 5)."""
     tidy_link = (
         sheet_tidy.enabled()
         and sheet is not None
@@ -321,15 +327,15 @@ async def _tidy_state(
         and svc.sheet_writer is not None
         and svc.spreadsheet_id is not None
     )
-    stored = await consent_stored(svc.repo)
-    tab = next((tab for tab, key in tab_bindings.items() if key == team_key), None)
+    stored = bindings.consent is not None
+    tab = next((tab for tab, key in bindings.tabs.items() if key == team_key), None)
     on = (
         stored
         and sheet is not None
         and tab is not None
         and team_key is not None
         and svc.spreadsheet_id is not None
-        and await consent_holds(svc.repo, svc.spreadsheet_id, sheet, tab, team_key)
+        and consent_held(bindings, svc.spreadsheet_id, sheet, tab, team_key)
     )
     return {"tidy_link": tidy_link, "consent_stored": stored, "consent_on": on}
 

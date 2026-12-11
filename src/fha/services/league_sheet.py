@@ -58,6 +58,7 @@ ROWS = "rows"
 # Bumped by every withdrawal of "Keep my tab in order": a consent save planned before
 # a withdrawal never lands after it (plan tab-order §0.5, TO-R4 finding 1).
 CONSENT_REV = "consent_rev"
+CONSENT = "arrange_consent"  # consent to keep the tab in order (sheet_tidy, plan tab-order §0.5)
 # Legacy, read only (before TO-F2a): {"entries": {tab: {row key: entry}}}
 ROW_BINDINGS = "row_bindings"
 MIN_OVERLAP = 0.5  # share of a tab's rows that must match a roster to suggest it
@@ -88,6 +89,7 @@ class Bindings:
     tab_rev: dict[str, int]
     rows: dict[str, dict[str, Any]]
     consent_rev: int = 0  # the document's CONSENT_REV at this read
+    consent: dict[str, Any] | None = None  # the document's CONSENT record at this read
 
     def binding(self, tab: str) -> TabBinding | None:
         team = self.tabs.get(tab)
@@ -231,6 +233,7 @@ async def load_bindings(repo: Repository) -> Bindings:
         {tab: int(rev) for tab, rev in revs.items()},
         {tab: dict(entries) for tab, entries in rows.items()},
         int(doc.get(CONSENT_REV, 0)),
+        doc.get(CONSENT),
     )
 
 

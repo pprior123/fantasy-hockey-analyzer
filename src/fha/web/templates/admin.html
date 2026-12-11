@@ -81,7 +81,7 @@
     {% for entry in auto_log %}
     <li><strong>{{ entry.outcome|capitalize }}</strong> <span class="muted">{{ (auto_now - entry.at)|ago }}{% if entry.source == 'manual' %} · manual write{% endif %}{% if entry.kind == 'arrange' %} · ordering write{% endif %}</span>
       {% if entry.reason %} · {{ entry.reason }}{% endif %}
-      {% if entry.kind == 'arrange' and entry.outcome == 'written' and entry.code is none %} · {{ entry.moved }} {{ 'row' if entry.moved == 1 else 'rows' }} moved{% endif %}
+      {% if entry.kind == 'arrange' and entry.outcome == 'written' and entry.code is none %} · {% if entry.moved %}{{ entry.moved }} {{ 'row' if entry.moved == 1 else 'rows' }} moved{% else %}Tidied your tab{% endif %}{% endif %}
       {% if entry.changes %} · {{ entry.changes|join(", ") }}{% endif %}
       {% if entry.cells %} ({{ entry.cells }} {{ 'cell' if entry.cells == 1 else 'cells' }}){% endif %}
       {% if entry.payroll_after is not none %} · PAYROLL {{ money(entry.payroll_after) }}{% endif %}

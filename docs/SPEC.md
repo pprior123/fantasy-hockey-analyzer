@@ -321,8 +321,9 @@ tab. It rewrites only the name, position, team and salary cells of player
 rows, as values: each matched row's name, position and team become what the
 app writes ("Last, First" and Yahoo's codes; the salary is never changed), and
 the counted range is ordered C, LW, RW, D, G, then rows with no recognisable
-position (the first position in the cell decides: `C,LW` is a C), by salary
-descending, then name, then the original row, within each. The players fill the counted range's
+position, by the position Tidy writes (Yahoo's, not the cell's current text;
+its first listed position decides: `C,LW` is a C), then by salary descending,
+then by the name Tidy writes, then by the original row. The players fill the counted range's
 player rows and its free blank rows in row order, so blank rows come last.
 Nameless salary lines (buyouts) and rows the parser skipped keep their place
 and are never written. The IR block is tidied in place: arranging never moves
@@ -333,7 +334,7 @@ depends on which row a player is in, only PAYROLL's total over the whole range
 (the owner, DECISIONS 2026-12-10 "Arranging the owner's tab: no formula
 depends on a player's row"). An arranged tab plans nothing.
 
-It refuses, with every reason, unless, from one fresh read: the tab is in sync
+It refuses unless, from one fresh read: the tab is in sync
 (an update would change nothing and refuse nothing; otherwise "Update your tab
 first"); every named row in the counted range
 and the IR block is matched, each to a distinct player on the roster ("Row N
@@ -344,15 +345,22 @@ N holds a formula"); every named row's salary is a whole number of dollars as
 read ("row N's salary isn't a whole-dollar number"); every player has a Yahoo
 name ("<id>'s name is missing from Yahoo"); and every final row reads as its
 own player ("rows N and M would read as the same player", "row N would read
-as <player>"). A row needing a match comes before "Update your tab first", so
-a typo is fixed in match review rather than written as a drop and an add.
+as <player>"). The preview lists the refusals of every condition but the
+last together, and the last one's (the final rows' keys) only when there are
+none of the others, since keys mean nothing until names and matches are sound;
+the confirm reports the first refusal. A row needing a match comes before
+"Update your tab first", so a typo is fixed in match review rather than
+written as a drop and an add.
 
 The page reads the sheet and the Yahoo roster afresh and shows the moves, the
 tidies, the pinned lines and the cells, under a signed preview valid for 10
 minutes. Its confirm re-reads both, re-plans, and writes only the same plan,
 through the same attempt record, write generation, protections, single batch
-and read-back as an update; the read-back also checks every salary exactly,
-PAYROLL unchanged, and that re-planning gives nothing. Row bindings whose key
+and read-back as an update. Unlike an update's confirm, both of the Tidy
+page's confirms refuse while any earlier write, an update's included, is
+unresolved ("an earlier write's outcome isn't known yet"). The read-back
+checks that every edited cell holds its new value, each written salary
+exactly, PAYROLL unchanged, and that re-planning finds nothing to do. Row bindings whose key
 changes (a tidied name or position) move with their rows, all or none, by one
 compare-and-set, only after the read-back passes; if another binding changed
 during the write, nothing is overwritten and the result says the cells were
@@ -362,30 +370,37 @@ written but the ordering isn't verified ("Open Tidy my tab again").
 turned on only by a confirm on the Tidy page that fully succeeds ("Tidy and keep
 in order"), or, on a tab already arranged, by "Keep in order", which writes
 nothing to Google. It holds only for the spreadsheet, the tab (its title and
-Google tab ID), the Yahoo team and the tab's binding as they were when
-given; when any of them changes it stops holding, and Admin shows it "on
-hold" until Tidy my tab turns it on again. Admin's switch turns it off; that
-always works, arranging off included. When consent was stored, turning it off
-also bumps the write generation, so a write that read the tab before it
-refuses ("the tab changed since it was read"). A Tidy confirm whose preview
-was shown before a withdrawal still writes, but leaves consent off ("Keep my
-tab in order was turned off meanwhile, so it stays off"); "Keep in order" then
-saves nothing.
+Google tab ID), the Yahoo team and the tab's binding revision as they were
+when given. While any of them differs it doesn't hold, and Admin shows it "on
+hold"; if they all return, it holds again with no new confirm. The binding
+revision changes whenever the tab is unbound and bound again, even to the
+same team, so that ends the consent for good: it takes a new Tidy confirm.
+Admin's switch turns it off; that always works, arranging off included.
+Turning it off stops automatic arranging; automatic updates go on under
+Auto-update my tab. Only when consent was stored does turning it off also
+bump the write generation, so a write that read the generation before the
+bump refuses ("the tab changed since it was read"); if the bump fails,
+consent is still off and only the consent checks apply. So a Tidy confirm
+whose read began before the bump landed is refused that way; one whose
+preview was shown before a withdrawal but whose read came after it writes,
+and leaves consent off ("Keep my tab in order was turned off meanwhile, so it
+stays off"); "Keep in order" then saves nothing.
 
 With consent, a check that an update has nothing to write for reads the sheet
 afresh (even when a stored sheet would settle it) and arranges in the same
 check. The update goes first, unchanged: if it writes or refuses, that is the
 check; a check never sends more than one batch. Otherwise the arrange plans
 from its own fresh read and writes if the plan is clean, or logs a skip with
-the reason. So a check with no update work costs two Google reads, three when
-it writes (the read-back). The flag, the switch, the saved generation, the
+the reason. So a check that reaches the arrange's planning costs two Google
+reads, normally three when it writes (the read-back); one whose update
+refuses ends on its first read. The flag, the switch, the saved generation, the
 unresolved attempts and consent are checked again before the batch is sent; a
 withdrawal stops it, logged as "Keep my tab in order was switched off or no
 longer holds for your tab" or, when its generation bump is seen first, as "the
 tab changed since it was read". A withdrawal that commits after that final
 consent check can't stop that one batch, which may reach Google after "off"
-has succeeded; the batch only reorders and tidies, and the next check sends
-nothing. After a roster change the order comes back at the next check with no
+has succeeded; the batch only reorders and tidies, and the next check
+arranges nothing (an update it has work for is still written). After a roster change the order comes back at the next check with no
 update work, so frequent changes can delay it. A stored copy from an `.xlsx`
 upload has no Google tab IDs: the check then reads afresh when the other
 identities hold, while Admin shows "on hold" until a live read replaces the

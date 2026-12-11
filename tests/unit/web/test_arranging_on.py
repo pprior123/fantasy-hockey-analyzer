@@ -11,7 +11,15 @@ from fha.services.sheet_auto import log_entries
 from tests.unit.league_sheet import sheets as s
 from tests.unit.web.test_screens import client
 from tests.unit.web.test_sheet_auto_page import AUTO, ORIGIN, browser, trigger
-from tests.unit.web.test_sheet_tidy_page import HIDDEN, PAGE, consent, kept, live, tidy_tab
+from tests.unit.web.test_sheet_tidy_page import (
+    HIDDEN,
+    PAGE,
+    consent,
+    kept,
+    live,
+    tidy_tab,
+    token_in,
+)
 
 
 def test_arranging_is_on_and_admin_offers_the_tidy_link_and_the_switch() -> None:
@@ -43,3 +51,15 @@ def test_without_the_sheet_writer_no_arrange_path_runs() -> None:
     assert sheet.writes == writes  # type: ignore[attr-defined]
     assert asyncio.run(log_entries(svc.repo)) == []
     assert consent(svc) is not None  # still stored: it just has nothing to act on
+
+    # the shared writer gate covers Keep in order too: a validly signed Keep token,
+    # previewed while writing was on, saves no consent once the writer is gone
+    svc, arranged = live(tidy_tab(swapped=False, below=[HIDDEN]))
+    c = client(svc)
+    html = c.get(PAGE).text
+    assert 'name="action" value="keep"' in html
+    svc.sheet_writer = None
+    keep = {"token": token_in(html), "action": "keep"}
+    assert c.post(PAGE, data=keep, headers=ORIGIN).status_code == 404
+    assert consent(svc) is None
+    assert arranged.writes == 0

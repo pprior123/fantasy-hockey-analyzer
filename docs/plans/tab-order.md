@@ -65,9 +65,9 @@ that's not needed anymore".
      formula in the sheet depends on **which row** a player is in on his tab. That covers a single player's cell, a
      SUM over some specific player rows, and a positional lookup (INDEX/OFFSET/VLOOKUP into his rows). PAYROLL's SUM
      over the whole range and the summary's CAP and PAYROLL references are fine.
-   - **Enforced in code:** the module constant `ARRANGE_ENABLED = False`. Every entry point checks it server-side:
-     the Tidy preview and confirm, the zero-edit consent, and the automatic arrange step. While it is False they
-     refuse ("ordering isn't enabled yet"). TO-6 set it True after the owner's yes (§3), recorded in DECISIONS.
+   - **Enforced in code:** the module constant `ARRANGE_ENABLED`, `True` since TO-6 (after the owner's yes, §3,
+     recorded in DECISIONS). Every entry point checks it server-side: the Tidy preview and confirm, the zero-edit
+     consent, and the automatic arrange step. Set to False, they all refuse ("ordering isn't enabled yet").
 2. **A separate pure planner, `plan_arrange(rows, layout, roster, bindings) -> ArrangePlan`.** `plan_update`, its
    refusals and its tests are untouched. `ArrangePlan` has `changes`, `edits`, `refusals`, `rebinds` and `kind =
    "arrange"`. Its changes are `move` (a player's four cells change row) and `tidy` (a row's text is rewritten,
@@ -855,6 +855,13 @@ consent). All accepted.
     shows them" is the Update page, not the Tidy page).
     SPEC §7 Admin names Tidy my tab and the switch. DECISIONS "2026-12-10 — Tab order: arranging my tab (PR #36)";
     CLAUDE.md "Stay in scope" gains one clause.
+- **TO-F8 (TO-R7's findings):** SPEC §4a and DECISIONS now say what "off" does (stops automatic arranging only;
+  an older Tidy confirm refuses `generation_changed` when its read began before a landed bump, else writes and
+  leaves consent off), that "on hold" lasts while an identity differs and a rebind's binding revision ends consent
+  for good, the read-back's exact checks, the preview's refusal groups and the confirm's first refusal, both Tidy
+  confirms' `earlier_unknown` rule, the sort key as `_order` has it (the written Yahoo position, salary descending,
+  the written name, the row), and the two-read cost's condition. §0.1 states the flag as True.
+  `test_arranging_on.py`'s writer-off test also posts a signed Keep token: 404, no consent.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

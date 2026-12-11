@@ -3239,15 +3239,20 @@ now True.
 - **Consent, "Keep my tab in order":** saved only by a fully successful Tidy
   confirm, or by "Keep in order" on an arranged tab; bound to the spreadsheet
   (its hash), the tab's title and Google tab ID, the team and the tab's binding
-  revision, and "on hold" when any of them changes. Turning it off always
-  works: it bumps a consent revision (a confirm previewed before it leaves
-  consent off, `consent_withdrawn`) and, when consent was stored, the write
-  generation.
+  revision, and "on hold" while any of them differs (it holds again if they
+  return; an unbind and rebind, even to the same team, changes the binding
+  revision and needs a new confirm). Turning it off always works and stops
+  automatic arranging; automatic updates go on under Auto-update my tab. It
+  bumps a consent revision (a confirm previewed before it but reading after it
+  writes and leaves consent off, `consent_withdrawn`) and, only when consent
+  was stored, the write generation; that bump can fail, leaving only the
+  consent checks.
 - **Automatic:** with consent, a check that sync has nothing to write for
   reads the sheet fresh and arranges in the same check; sync goes first and a
-  check sends at most one batch. Cost: two Google reads per check with no
-  sync work (the check's fresh read, then the arrange's own read with the
-  generation read just before it), three when it writes. Trade-off: after a
+  check sends at most one batch. Cost: two Google reads per check that
+  reaches arrange planning (the check's fresh read, then the arrange's own
+  read with the generation read just before it), normally three when it
+  writes; a check whose sync refuses ends on its first read. Trade-off: after a
   roster change the order returns only at the next check with no sync work.
 - **The write generation** (`write_generation`): every journaled write, sync
   or arrange, manual or automatic, reads it before its sheet read, claims it
@@ -3261,7 +3266,8 @@ now True.
   succeeded (by event order; the batch is a reversible permutation, and
   closing the window would make withdrawal wait on or be refused by a write in
   flight). A withdrawal with consent stored also makes a sync or Tidy that
-  read the generation before it refuse with `generation_changed`, and an
+  read the generation before its bump landed refuse with `generation_changed`
+  (if the bump succeeds), and an
   automatic arrange it stops logs `generation_changed` rather than
   `consent_off` when the bump is seen first.
 

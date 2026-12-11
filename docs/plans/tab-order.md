@@ -176,7 +176,9 @@ that's not needed anymore".
      team or position can change while the order stays put.
      - On the fresh read, sync refusals are checked before the no-change branch: a refusal is logged, as today, and
        no arrange is tried.
-     - The cost is one Google read per Yahoo fetch while the switch is on.
+     - The cost, while the switch is on: a check with no sync work takes two Google reads (the stored path's
+       fresh read, then the arrange's own read with `G0` just before it), three with a write's read-back (TO-5,
+       team-lead 2026-12-10: never pairing `G0` with an earlier read is worth the extra read).
    - **One batch per check.**
      - Sync goes first, unchanged. If it writes or refuses, that's the check.
      - Only when sync has nothing to write does it plan the arrange, from the fresh read. It writes if the plan is
@@ -693,6 +695,28 @@ snapshot), each pinned by a test the reviewer saw fail against the old code. No 
     with the confirm disabled.
   - Moved to TO-5: pin the `spreadsheet_id` wiring and `repr=False`, and the `record_manual_attempt_outcome` call;
     the Admin log's wording for arrange codes (REASONS has none, and it doesn't say it was an ordering write).
+- **TO-5 (done, `6e58236`), accepted by team-lead:** `auto_update(..., spreadsheet_id=None)` (the route passes
+  `svc.spreadsheet_id`; None never arranges).
+  - `_keeping` checks the flag first (no I/O), then the ID, then `consent_holds`; with consent, a stored sheet with
+    no sync changes goes on to a fresh read; on it a sync refusal is logged first and no arrange is tried; no changes
+    means `write_arrange(by="auto")` through `WriteJournal(repo, "auto", "arrange")`.
+  - `G0`: the arrange's own read in `prepare_arrange` (§0.7's cost line corrected). Sync with changes but no edits
+    still returns None, no arrange, as today.
+  - Re-checks in `before_write` and the last check: the flag (`arrange_off`), eligibility (`superseded`,
+    `switched_off`), consent (`consent_for`: stored for exactly the plan's identities, the snapshot's binding still
+    holding; new code `consent_off`). `before_rebind` checks the identities only (`identity_holds`, also used by
+    `confirm_tidy`): consent withdrawn during the write still persists the rebinds, since the cells are written.
+  - `REFUSED_BEFORE_POST` (`superseded`, `switched_off`, `arrange_off`, `consent_off`): a last-check code there is
+    "refused", not "rejected". `WriteResult.moved`; N = players whose row changed (a tidy-only success reads "0 rows
+    moved"). `REASONS` gains `arrange_off`, `consent_off`, `ordering_unverified`, `binding_changed`.
+  - `AutoUpdate.kind`/`.moved` stored only for arrange entries; Admin log "· ordering write", "· N rows moved" only
+    on a full success. The banner keys on kind + code: green "Ordered your tab: N rows moved (C cells)" only for a
+    full success; a written result with `release_failed` shows green plus the release line, as sync does.
+  - `record_manual_attempt_outcome(..., kind)`; the Tidy confirm passes "arrange". TO-4b's pins are in.
+  - For TO-R4 and TO-6: the redundant attempt check in `_arrange`'s `before_write` (the journal's blocker answers
+    first); two weak tests (`test_arrange_codes_have_their_own_wording`,
+    `test_the_team_key_of_a_missing_team_never_arranges`); SPEC §4a and DECISIONS record the read cost and
+    `consent_off`.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

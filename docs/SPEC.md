@@ -383,12 +383,14 @@ included. Turning it off stops automatic arranging; automatic updates go on
 under Auto-update my tab. Only when consent was stored does turning it off
 also bump the write generation: a write (an update or a Tidy, manual or
 automatic) that read the generation before the bump and checks its claim after
-it refuses ("the tab changed since it was read"); one already past its last
-claim check goes ahead. If the bump fails, consent is still off and only the
-consent checks apply. A Tidy confirm whose preview was shown before a
-withdrawal never turns consent back on: if its write goes ahead, consent stays
-off ("Keep my tab in order was turned off meanwhile, so it stays off"), and
-"Keep in order" saves nothing.
+it refuses ("the tab changed since it was read"); a bump after a write's last
+claim check can't change the generation that check already read, but the
+checks after it still apply (for an automatic arrange, the consent check and
+the deadline). If the bump fails, consent is still off and only the consent
+checks apply. A Tidy confirm whose preview was shown before a withdrawal never
+turns consent back on: if its write goes ahead, consent stays off ("Keep my
+tab in order was turned off meanwhile, so it stays off"), and "Keep in order"
+saves nothing.
 
 With consent, a check that an update has nothing to write for reads the sheet
 afresh (even when a stored sheet would settle it) and arranges in the same

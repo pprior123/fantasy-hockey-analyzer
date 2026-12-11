@@ -886,9 +886,11 @@ TO-R8 findings 2 and 3 closed; finding 1 reduced to one Low. team-lead checked i
   the written name, the row), and the two-read cost's condition. §0.1 states the flag as True.
   `test_arranging_on.py`'s writer-off test also posts a signed Keep token: 404, no consent.
 - **TO-F9 (TO-R8's findings 1 to 3):** TO-R8's wording, team-lead's text: the generation refusal hangs on the claim
-  checks (a write past its last one goes ahead), an older Tidy confirm never turns consent back on, an unresolved
-  write blocks the Tidy batch and the Keep save (an arranged tab still reads "Nothing to write"), and the one-read
-  end is a refusal in the first fresh plan. SPEC §4a and DECISIONS only.
+  checks (a bump after the last one leaves only the later checks: TO-F10), an older Tidy confirm never turns consent
+  back on, an unresolved write blocks the Tidy batch and the Keep save (an arranged tab still reads "Nothing to
+  write"), and the one-read end is a refusal in the first fresh plan. SPEC §4a and DECISIONS only.
+- **TO-F10 (TO-R9's finding 1):** a bump after a write's last claim check can't change the generation it read, but
+  the later checks still apply (the automatic arrange's consent check, the deadline). SPEC §4a and DECISIONS only.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

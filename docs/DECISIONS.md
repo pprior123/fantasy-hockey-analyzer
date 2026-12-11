@@ -3267,9 +3267,10 @@ now True.
   closing the window would make withdrawal wait on or be refused by a write in
   flight). A withdrawal with consent stored also makes a sync or Tidy that
   read the generation before the bump and checks its claim after it refuse
-  with `generation_changed` (if the bump succeeds; a write past its last claim
-  check still sends), and an automatic arrange it stops logs
-  `generation_changed` rather than `consent_off` when the bump is seen first.
+  with `generation_changed` (if the bump succeeds; a bump after a write's last
+  claim check leaves only its later checks, such as the automatic arrange's
+  consent check), and an automatic arrange it stops logs `generation_changed`
+  rather than `consent_off` when the bump is seen first.
 
 **Why.** The owner asked for the order and a one-time clean-up of old rows
 (2026-12-10). Ordering inside every sync write (plan v1, v2) met drops, adds,

@@ -558,6 +558,12 @@ accepted.
 | 1 | Medium | The last check samples `now` before awaiting the blocker and the generation read, so a claim expiring during those reads still sends. | Sample the clock after the generation document is read, immediately before deciding; a test with an otherwise valid claim and no takeover, expiry landing during the read. TO-F4. |
 | 2 | Medium | `_update_bindings` reads the legacy document before every write, so after migration a failed legacy read blocks a healthy write (an Admin confirm, a sync's settlement after Google wrote). The §5 TO-F2a note called the read harmless: wrong. | Read the legacy document only when the conditional update meets a snapshot without `rows`; a retry that sees `rows` ignores it. A test: migrated document, legacy read failing, the write succeeds. TO-F4. |
 
+### TO-R3 (narrow re-check of TO-F4, quality-mgr, 2026-12-10, at `fea3f32`): approve
+
+Both TO-R2 findings closed (the last check's clock after the generation read; the legacy read only for an unmigrated
+snapshot), each pinned by a test the reviewer saw fail against the old code. No new High or Medium. Gates green
+(3291 passed, 43 skipped). The TO-R1 fix round is complete; next TO-4b, then TO-5.
+
 ## 5. Implementation notes
 
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does

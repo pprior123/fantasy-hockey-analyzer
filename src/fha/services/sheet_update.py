@@ -339,17 +339,15 @@ async def bump_generation(repo: Repository) -> None:
     await update_document(repo, COLLECTION, GENERATION, change)
 
 
-async def _still_claimed(repo: Repository, gen0: int, owner: str, clock: Clock) -> bool:
-    """Whether ``owner`` still holds the claim on ``gen0``: the deadline is judged by
-    the clock read after the document arrives, so a claim expiring during the read
-    is not held (TO-R2 finding 1)."""
+async def _claim_deadline(repo: Repository, gen0: int, owner: str) -> float | None:
+    """The deadline of ``owner``'s claim on ``gen0``, or None when it no longer holds
+    it. The caller judges the deadline by a clock read after its own last awaited
+    check, so a claim expiring during those reads is not held (TO-R2 finding 1,
+    TO-R5 finding 2)."""
     doc = await repo.get(COLLECTION, GENERATION)
-    return (
-        doc is not None
-        and doc["gen"] == gen0 + 1
-        and doc.get("owner") == owner
-        and doc["deadline"] > clock.now()
-    )
+    if doc is None or doc["gen"] != gen0 + 1 or doc.get("owner") != owner:
+        return None
+    return float(doc["deadline"])
 
 
 async def _release(repo: Repository, owner: str) -> bool:
@@ -582,7 +580,10 @@ async def journaled_write(
     the record is cleared unless the outcome is unknown after sending. The write
     claims the generation ``gen0`` (``read_generation``, read before the fresh sheet
     read planned from) after recording, must still hold it in the last check, and
-    releases it in the ``finally``, whatever the result."""
+    releases it in the ``finally``, whatever the result. The last check runs the
+    attempts, then the claim's read, then ``before_post``, and judges the claim's
+    deadline by a clock read after that: the caller's check is the last read before
+    the send."""
     try:
         blocked = await journal.blocker(clock.now())
     except RepositoryError:
@@ -602,16 +603,22 @@ async def journaled_write(
         nonlocal post_started
         post_started = True
 
-    async def last_check() -> str | None:  # the caller's, then the attempts but this one
-        if before_post is not None and (code := await before_post()) is not None:
-            return code
+    async def last_check() -> str | None:
+        # The attempts but this one, then the claim, then the caller's check (the
+        # automatic arrange's authoritative consent read), so the caller's read is
+        # the last awaited one before the send; the claim's deadline is judged by a
+        # clock read after it (TO-R5 finding 2).
         try:
             if (code := await journal.blocker(clock.now(), exclude=attempt_id)) is not None:
                 return code
-            held = await _still_claimed(journal.repo, gen0, attempt_id, clock)
-            return None if held else "generation_changed"
+            until = await _claim_deadline(journal.repo, gen0, attempt_id)
         except RepositoryError:
             return "storage_failed"
+        if until is None:
+            return "generation_changed"
+        if before_post is not None and (code := await before_post()) is not None:
+            return code
+        return None if until > clock.now() else "generation_changed"
 
     try:
         try:

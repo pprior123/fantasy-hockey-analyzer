@@ -3,6 +3,7 @@ to keep the tab in order, a check that roster sync has nothing to write for
 reads fresh and arranges the tab in the same check, journaled as an automatic
 ``arrange``; synthetic sheets only."""
 
+import asyncio
 import time
 from dataclasses import asdict, replace
 from typing import Any
@@ -286,7 +287,11 @@ async def test_a_change_mid_check_stops_the_write(
     change: str, code: str, when: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Between the arrange's read and its plan's check (``before_write``), or between
-    that check and the send (the last callback)."""
+    that check and the send (the last callback). A withdrawal before the last check
+    also bumps the write generation, which that check reads before consent (TO-R5
+    finding 2): ``generation_changed`` there."""
+    if (change, when) == ("consent", "send"):
+        code = "generation_changed"
     app = await consented()
 
     async def happen() -> None:
@@ -356,6 +361,79 @@ async def test_a_withdrawal_after_the_consent_checks_sends_nothing(at: str) -> N
     assert writer.writes == []
     assert await real_get(COLLECTION, TAB_BINDINGS) is not None
     assert CONSENT not in (await real_get(COLLECTION, TAB_BINDINGS) or {})
+    assert (await real_get(COLLECTION, GENERATION) or {}).get("owner") is None  # released
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
+
+
+@pytest.mark.parametrize(
+    "case", ["failed_bump", "overlapping_off", "after_generation_read", "off_and_on"]
+)
+async def test_a_withdrawal_during_the_last_check_sends_nothing_without_the_bump(
+    case: str,
+) -> None:
+    """TO-R5 finding 2: the last check reads consent after the claimed generation, so
+    a withdrawal that completes during or after that read stops the batch even when
+    the generation still looks claimed: its bump failed (``failed_bump``), a second
+    "off" returned while the first's bump is pending (``overlapping_off``), or the
+    bump came after the generation was read (``after_generation_read``). Consent
+    given again since (``off_and_on``, the same identities) is not the plan's: its
+    ``consent_rev`` moved on."""
+    app = await consented()
+    repo = app.repo
+    real_get, real_versioned = repo.get, repo.get_versioned
+    fired: list[str] = []
+    failing = False
+    gate, entered = asyncio.Event(), asyncio.Event()
+    held = False
+    first: asyncio.Task[bool] | None = None
+
+    async def get_versioned(collection: str, doc_id: str) -> Any:
+        nonlocal failing, held
+        if doc_id == GENERATION and failing:
+            failing = False
+            raise RepositoryError("project fha-prod refused", detail="HTTP 503")
+        if doc_id == GENERATION and held:
+            held = False
+            entered.set()
+            await gate.wait()
+        return await real_versioned(collection, doc_id)
+
+    async def get(collection: str, doc_id: str) -> Any:
+        nonlocal failing, held, first
+        doc = await real_get(collection, doc_id)
+        if doc_id != GENERATION or not doc or not doc.get("owner") or fired:
+            return doc
+        fired.append(case)  # the claim holds: this is the last check's generation read
+        if case == "failed_bump":
+            failing = True
+            assert await withdraw_consent(repo)  # off, though the bump failed
+        elif case == "overlapping_off":
+            held = True
+            first = asyncio.create_task(withdraw_consent(repo))
+            await entered.wait()  # the first "off" is at its bump
+            assert not await withdraw_consent(repo)  # the second returns: already off
+        else:
+            given = (await real_get(COLLECTION, TAB_BINDINGS) or {})[CONSENT]
+            assert await withdraw_consent(repo)  # healthy, after the read
+            if case == "off_and_on":  # a later confirm saves the same consent again
+                await update_document(
+                    repo, COLLECTION, TAB_BINDINGS, lambda d: {**(d or {}), CONSENT: given}
+                )
+            return doc  # the read came back before it
+        return await real_get(collection, doc_id)  # a fresh snapshot: still claimed
+
+    repo.get = get  # type: ignore[method-assign]
+    repo.get_versioned = get_versioned  # type: ignore[method-assign]
+    writer = FakeLeagueSheetWriter()
+    result = await run(app, Sheet(BEFORE, BEFORE, IN_ORDER), writer)
+    if first is not None:
+        gate.set()
+        assert await first
+    assert fired == [case]
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", "consent_off")
+    assert writer.writes == []
+    assert (CONSENT in (await real_get(COLLECTION, TAB_BINDINGS) or {})) == (case == "off_and_on")
     assert (await real_get(COLLECTION, GENERATION) or {}).get("owner") is None  # released
     assert await app.repo.all(WRITE_ATTEMPTS) == {}
 
@@ -494,14 +572,20 @@ async def test_an_uploaded_copy_without_consent_ends_the_check(why: str) -> None
     assert writer.writes == []
 
 
+@pytest.mark.parametrize("failing", ["every_read", "consent_read"])
 async def test_a_storage_failure_in_the_last_check_sends_nothing(
-    monkeypatch: pytest.MonkeyPatch,
+    failing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Storage failing for the whole last check (its generation read fails first),
+    or only for its final consent read, after the claim held (TO-R5 finding 2)."""
     app = await consented()
+    real = app.repo.get
 
     class StorageDown(FakeLeagueSheetWriter):
         async def write(self, tab: Any, edits: Any, **kwargs: Any) -> None:
-            async def down(*args: Any) -> Any:
+            async def down(collection: str, doc_id: str) -> Any:
+                if failing == "consent_read" and doc_id != TAB_BINDINGS:
+                    return await real(collection, doc_id)
                 raise RepositoryError("down")
 
             monkeypatch.setattr(app.repo, "get", down)

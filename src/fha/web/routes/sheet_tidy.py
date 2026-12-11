@@ -7,8 +7,10 @@ plan's reasons, or its changes, pinned lines and cells, and signs the plan's
 digest. The confirm (POST) fetches Yahoo afresh again and calls "Tidy and keep
 in order" (``confirm_tidy``) or, for a tab already in order, "Keep in order"
 (``keep_in_order``); the services re-read, re-plan and refuse on a different
-digest. Each result is judged on its code, never on ``ok``: a written result
-with a code (``ordering_unverified``, ``binding_changed``) is not a success.
+digest; the token signs the digest with the preview's ``consent_rev``, so a
+withdrawal after the preview leaves consent off (TO-R5 finding 1). Each result
+is judged on its code, never on ``ok``: a written result with a code
+(``ordering_unverified``, ``binding_changed``) is not a success.
 
 Admin's "Keep my tab in order" switch can only turn consent off; only a Tidy
 confirm turns it on. Turning it off works with arranging disabled (the safe
@@ -32,7 +34,13 @@ from fha.domain.sheet_update import TabLayout, TabRow
 from fha.services import sheet_tidy
 from fha.services.settings import SettingsError
 from fha.services.sheet_auto import record_manual_attempt_outcome
-from fha.services.sheet_tidy import DISABLED, confirm_tidy, keep_in_order, preview_tidy
+from fha.services.sheet_tidy import (
+    DISABLED,
+    TidyPreview,
+    confirm_tidy,
+    keep_in_order,
+    preview_tidy,
+)
 from fha.services.sheet_update import WriteResult
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.storage.repository import RepositoryError
@@ -115,7 +123,7 @@ async def tidy_page(request: Request) -> HTMLResponse:
         tab=update.sync.tab if update is not None else None,
         plan=plan,
         pinned=pinned_rows(update.sync.rows, update.sync.layout) if update is not None else [],
-        token=_confirmer(request).dumps(shown.digest) if signed else None,
+        token=_confirmer(request).dumps(_signed(shown)) if signed else None,
         yahoo_ago=data.refreshed_label,
     )
 
@@ -132,11 +140,12 @@ async def tidy_confirm(
     if action not in ("tidy", "keep"):
         raise HTTPException(400)
     try:
-        expected = _confirmer(request).loads(token, max_age=TIDY_MAX_AGE)
+        signed = _confirmer(request).loads(token, max_age=TIDY_MAX_AGE)
     except BadSignature:  # tampered, or expired
         return _back_here(request, "error", TOO_OLD)
-    if not isinstance(expected, str):
+    if (unsigned := _unsigned(signed)) is None:  # an old or malformed shape
         return _back_here(request, "error", TOO_OLD)
+    expected, consent_rev = unsigned
     try:  # Yahoo as it is now: the services re-plan against it
         data = await page_data(request, force=True)
     except NO_DATA as e:
@@ -157,7 +166,7 @@ async def tidy_confirm(
     snapshot = data.view.snapshot
     if action == "keep":
         result = await keep_in_order(
-            svc.repo, svc.clock, svc.sheet, snapshot, svc.spreadsheet_id, expected
+            svc.repo, svc.clock, svc.sheet, snapshot, svc.spreadsheet_id, expected, consent_rev
         )
     else:
         result = await confirm_tidy(
@@ -168,6 +177,7 @@ async def tidy_confirm(
             snapshot,
             svc.spreadsheet_id,
             expected,
+            consent_rev,
         )
         await record_manual_attempt_outcome(svc.repo, svc.clock, result, "arrange")
     kind, text = outcome(result, "keep" if action == "keep" else "tidy")
@@ -198,6 +208,22 @@ async def consent_off(
         )
     text = "Keep my tab in order is off." if withdrawn else "Keep my tab in order was already off."
     return _back(request, "ok", text, anchor="sheet")
+
+
+def _signed(shown: TidyPreview) -> dict[str, Any]:
+    """The token's payload: the plan's digest and the preview's ``consent_rev``."""
+    rev = shown.update.consent_rev if shown.update is not None else 0
+    return {"digest": shown.digest, "consent_rev": rev}
+
+
+def _unsigned(payload: object) -> tuple[str, int] | None:
+    """The digest and ``consent_rev`` a token signed, or None for any other shape."""
+    if not isinstance(payload, dict) or set(payload) != {"digest", "consent_rev"}:
+        return None
+    digest, rev = payload["digest"], payload["consent_rev"]
+    if not isinstance(digest, str) or type(rev) is not int:
+        return None
+    return digest, rev
 
 
 def _confirmer(request: Request) -> URLSafeTimedSerializer:

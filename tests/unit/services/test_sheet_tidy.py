@@ -78,6 +78,7 @@ async def confirm(
     repo: InMemoryRepository,
     sheet: str = SHEET,
     before_post: Any = None,
+    rev: int | None = None,
 ):  # type: ignore[no-untyped-def]
     writer = FakeLeagueSheetWriter()
     result = await confirm_tidy(
@@ -88,13 +89,30 @@ async def confirm(
         await snapshot(),
         sheet,
         digest or "",
+        await consent_rev(repo) if rev is None else rev,
         before_post=before_post,
     )
     return result, writer
 
 
-async def keep(digest: str | None, read: Any, repo: InMemoryRepository, sheet: str = SHEET) -> Any:
-    return await keep_in_order(repo, Clock(), Reads(read), await snapshot(), sheet, digest or "")
+async def keep(
+    digest: str | None,
+    read: Any,
+    repo: InMemoryRepository,
+    sheet: str = SHEET,
+    rev: int | None = None,
+) -> Any:
+    rev = await consent_rev(repo) if rev is None else rev
+    return await keep_in_order(
+        repo, Clock(), Reads(read), await snapshot(), sheet, digest or "", rev
+    )
+
+
+async def consent_rev(repo: InMemoryRepository) -> int:
+    """The bindings' consent_rev now: the revision a preview taken now would sign
+    (read past any test hook on ``repo.get``)."""
+    doc = await InMemoryRepository.get(repo, COLLECTION, TAB_BINDINGS)
+    return int((doc or {}).get(CONSENT_REV, 0))
 
 
 async def consent(repo: InMemoryRepository) -> Any:
@@ -406,6 +424,7 @@ async def test_keep_in_order_refuses_an_attempt_that_appears_during_its_fresh_re
         await snapshot(),
         SHEET,
         shown.digest or "",
+        shown.update.consent_rev,
     )
     assert (result.kind, result.code) == ("refused", "earlier_unknown")
     assert await consent(repo) is None
@@ -427,7 +446,7 @@ async def test_keep_in_order_refuses_a_plan_with_a_problem_or_refusal() -> None:
 async def test_keep_in_order_on_an_unreadable_sheet_saves_nothing() -> None:
     repo = await bound_repo()
     result = await keep_in_order(
-        repo, Clock(), Reads(LeagueSheetError("no access")), await snapshot(), SHEET, "x"
+        repo, Clock(), Reads(LeagueSheetError("no access")), await snapshot(), SHEET, "x", 0
     )
     assert (result.kind, result.code) == ("unreadable", "sheet_unreadable")
     assert result.message == "Nothing was saved: the sheet couldn't be read (no access)."
@@ -695,6 +714,7 @@ async def test_a_withdrawal_during_a_tidy_write_leaves_consent_off() -> None:
         await snapshot(),
         SHEET,
         shown.digest or "",
+        shown.update.consent_rev,
     )
     assert (result.kind, result.code, result.applied) == ("written", "consent_withdrawn", "yes")
     assert result.message.endswith(f"{WITHDRAWN}.")
@@ -718,6 +738,77 @@ async def test_a_withdrawal_before_keep_in_orders_update_leaves_consent_off() ->
     assert repo.between is None
     assert (result.kind, result.code) == ("refused", "consent_withdrawn")
     assert result.message == f"Nothing was saved: {WITHDRAWN}."
+    assert await consent(repo) is None
+
+
+class WithdrawDuringRead(Reads):
+    """The owner turns consent off while the confirm's fresh sheet read is in flight
+    (its first fetch), before the bindings snapshot taken after it."""
+
+    def __init__(self, repo: InMemoryRepository, *sheets: Any) -> None:
+        super().__init__(*sheets)
+        self.repo, self.fired = repo, False
+
+    async def fetch(self) -> Any:
+        if not self.fired:
+            self.fired = True
+            await withdraw_consent(self.repo)
+        return await super().fetch()
+
+
+async def test_a_withdrawal_during_a_first_tidy_confirms_fresh_read_leaves_consent_off() -> None:
+    """TO-R5 finding 1: no consent yet; the owner's "off" lands during the confirm's
+    fresh read. The preview's revision is the one checked, so the write and its
+    rebinds land and consent stays off."""
+    repo = await bound_repo()
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+    assert not shown.consent
+    reads = WithdrawDuringRead(repo, live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO))
+    writer = FakeLeagueSheetWriter()
+    result = await confirm_tidy(
+        repo,
+        Clock(),
+        reads,
+        writer,
+        await snapshot(),
+        SHEET,
+        shown.digest or "",
+        shown.update.consent_rev,
+    )
+    assert reads.fired
+    assert (result.kind, result.code, result.applied) == ("written", "consent_withdrawn", "yes")
+    assert result.message.endswith(f"{WITHDRAWN}.")
+    assert len(writer.writes) == 1
+    bound = await pinecone(repo)  # the rebinds settled
+    assert OLD_KEY not in bound
+    assert bound[NEW_KEY]["player_id"] == "2"
+    assert await consent(repo) is None
+
+
+async def test_a_withdrawal_during_keep_in_orders_fresh_read_saves_nothing() -> None:
+    repo = await bound_repo()
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+    reads = WithdrawDuringRead(repo, live(ARRANGED, TAB_TWO))
+    result = await keep_in_order(
+        repo, Clock(), reads, await snapshot(), SHEET, shown.digest or "", shown.update.consent_rev
+    )
+    assert reads.fired
+    assert (result.kind, result.code) == ("refused", "consent_withdrawn")
+    assert result.message == f"Nothing was saved: {WITHDRAWN}."
+    assert await consent(repo) is None
+
+
+async def test_a_preview_reused_after_an_off_leaves_consent_off() -> None:
+    """TO-R5 finding 1, the reviewer's case: one zero-edit preview, Keep turns
+    consent on, the owner turns it off, the same preview's Keep again: still off."""
+    repo = await bound_repo()
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+    first = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo, rev=shown.update.consent_rev)
+    assert (first.kind, first.code) == ("up_to_date", None), first.message
+    assert await consent(repo) is not None
+    assert await withdraw_consent(repo)
+    again = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo, rev=shown.update.consent_rev)
+    assert (again.kind, again.code) == ("refused", "consent_withdrawn")
     assert await consent(repo) is None
 
 

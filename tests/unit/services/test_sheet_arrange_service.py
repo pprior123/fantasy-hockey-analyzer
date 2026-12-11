@@ -27,7 +27,7 @@ from fha.sources.yahoo.models import RosterEntry
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import confirm, stored_rows
+from tests.unit.services.repos import AfterClaim, confirm, stored_rows
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, ReadOrder, yplayer
 from tests.unit.services.test_sheet_update_service import (
     AFTER,
@@ -281,14 +281,16 @@ async def test_the_last_check_before_sending_sees_an_attempt_recorded_meanwhile(
         ("arrange", "sync", "earlier_unknown"),
     )
     for kind, other, code in cases:
-        repo = await bound_repo()
+        repo = AfterClaim()  # recorded after this write's claim, before its last check
+        await bind_tab(repo, "Pinecone", ONE.team_key)
+        await bind_tab(repo, "Maple", TWO.team_key)
 
         async def competing(repo: Any = repo, other: AttemptKind = other) -> None:
             await repo.put(WRITE_ATTEMPTS, "other", attempt(other))
 
-        result, writer, _ = await journaled(
-            BEFORE, AFTER, kind=kind, before_post=competing, repo=repo
-        )
+        repo.hook = competing
+        result, writer, _ = await journaled(BEFORE, AFTER, kind=kind, repo=repo)
+        assert repo.hook is None  # it ran
         assert (result.kind, result.code) == ("refused", code), result.message
         assert result.message == f"Nothing was written: {BLOCKED[code]}."
         assert writer.writes == []

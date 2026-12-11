@@ -5,7 +5,9 @@ releases it in the ``finally``. So a plan is sent only if no other write was in
 flight or finished between its read and its send."""
 
 import asyncio
-from typing import Any
+from typing import Any, cast
+
+import pytest
 
 from fha.services import sheet_arrange
 from fha.services.free_agents import set_aav_override
@@ -27,6 +29,7 @@ from fha.services.sheet_update import (
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError, Version
+from tests.unit.services.repos import AfterClaim
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO
 from tests.unit.services.test_sheet_arrange_service import LOST, SYNCED
 from tests.unit.services.test_sheet_arrange_write import ARRANGED, planned_repo
@@ -357,39 +360,49 @@ async def test_a_write_whose_claim_was_taken_over_before_sending_sends_nothing()
 
 
 class ExpiringRead(InMemoryRepository):
-    """Once armed, moves ``clock`` to ``to`` while the next generation read is in flight."""
+    """Moves ``clock`` to ``to`` while the last check reads the claimed generation
+    (the first generation read that finds an owner)."""
 
     def __init__(self, clock: Clock, to: float) -> None:
         super().__init__()
-        self.clock, self.to, self.armed = clock, to, False
+        self.clock, self.to, self.armed = clock, to, True
 
     async def get(self, collection: str, doc_id: str) -> Any:
         doc = await super().get(collection, doc_id)
-        if self.armed and (collection, doc_id) == (COLLECTION, GENERATION):
+        claimed = doc is not None and doc.get("owner") is not None
+        if self.armed and (collection, doc_id) == (COLLECTION, GENERATION) and claimed:
             self.armed = False
             self.clock.at = self.to
         return doc
 
 
-async def test_a_claim_expiring_during_the_last_checks_generation_read_sends_nothing() -> None:
-    """TO-R2 finding 1: the deadline clause alone. The claim is still this write's (same
-    owner and generation, no takeover); the clock reaches its deadline while the last
-    check reads the generation, so the check judges by that later time: nothing sent.
-    One second earlier, the same write goes through."""
+@pytest.mark.parametrize("during", ["generation_read", "callers_check"])
+async def test_a_claim_expiring_during_the_last_check_sends_nothing(during: str) -> None:
+    """TO-R2 finding 1, TO-R5 finding 2: the deadline clause alone. The claim is
+    still this write's (same owner and generation, no takeover); the clock reaches
+    its deadline while the last check reads the generation, or during the caller's
+    check after it (the last read before the send), so the check judges by that
+    later time: nothing sent. One second earlier, the same write goes through."""
     for at, kind, code in (
         (T0 + ATTEMPT_SECONDS, "refused", "generation_changed"),
         (T0 + ATTEMPT_SECONDS - 1, "written", None),
     ):
         clock = Clock()
         repo = await setup(ExpiringRead(clock, at))
+        repo.armed = during == "generation_read"
+        checked: list[float] = []
 
-        async def arm(repo: Any = repo) -> None:
-            repo.armed = True
+        async def late(
+            clock: Clock = clock, at: float = at, checked: list[float] = checked
+        ) -> None:
+            if during == "callers_check":
+                clock.at = at
+            checked.append(clock.at)
 
-        result, writer = await sync(repo, BEFORE, AFTER, clock=clock, before_post=arm)
-        assert (result.kind, result.code) == (kind, code), at
-        assert repo.armed is False  # the last check read the generation
-        assert clock.at == at  # and that read moved the clock
+        result, writer = await sync(repo, BEFORE, AFTER, clock=clock, before_post=late)
+        assert (result.kind, result.code) == (kind, code), (during, at)
+        assert repo.armed is False  # armed only for the generation read, and it fired
+        assert checked == [at]  # the caller's check ran after that read, at the late time
         assert len(writer.writes) == (kind == "written"), at
         assert await generation(repo) == {"gen": 2}  # claimed, then released
 
@@ -420,25 +433,30 @@ async def test_a_late_manual_sync_against_the_automatic_one_and_the_inverse() ->
 
 
 async def test_the_automatic_last_check_blocks_on_a_new_unresolved_attempt_of_either_kind() -> None:
-    """F4: an attempt recorded meanwhile with no claim (a legacy writer) still stops
-    the automatic sync; a manual sync is only warned about a sync attempt."""
+    """F4: an attempt recorded meanwhile (after the claim, before the last check) with
+    no claim of its own (a legacy writer) still stops the automatic sync; a manual
+    sync is only warned about a sync attempt."""
     for record in ({}, {"kind": "sync"}, {"kind": "arrange"}):
-        repo = await setup()
+        repo = cast(AfterClaim, await setup(AfterClaim()))
 
         async def recorded(repo: Any = repo, record: Any = record) -> None:
             doc = {"at": T0, "deadline": T0 + 60, "source": "manual", "cells": 4, **record}
             await repo.put(WRITE_ATTEMPTS, "legacy", doc)
 
-        result, writer = await sync(repo, BEFORE, by="auto", before_post=recorded)
+        repo.hook = recorded
+        result, writer = await sync(repo, BEFORE, by="auto")
+        assert repo.hook is None, record  # it ran
         assert (result.kind, result.code) == ("refused", "earlier_unknown"), record
         assert writer.writes == []
-    repo = await setup()
+    repo = cast(AfterClaim, await setup(AfterClaim()))
 
     async def a_sync(repo: Any = repo) -> None:
         doc = {"at": T0, "deadline": T0 + 60, "source": "auto", "cells": 4, "kind": "sync"}
         await repo.put(WRITE_ATTEMPTS, "other", doc)
 
-    result, writer = await sync(repo, BEFORE, AFTER, before_post=a_sync)
+    repo.hook = a_sync
+    result, writer = await sync(repo, BEFORE, AFTER)
+    assert repo.hook is None
     assert result.kind == "written", result.message
 
 
@@ -456,7 +474,14 @@ async def test_a_tidy_confirm_words_a_refused_claim(monkeypatch: Any) -> None:
     await repo.put(COLLECTION, GENERATION, {"gen": 0, "owner": "busy", "deadline": T0 + 1})
     writer = FakeLeagueSheetWriter()
     result = await confirm_tidy(
-        repo, Clock(), Reads(unarranged()), writer, await snapshot(), SHEET, shown.digest
+        repo,
+        Clock(),
+        Reads(unarranged()),
+        writer,
+        await snapshot(),
+        SHEET,
+        shown.digest,
+        shown.update.consent_rev,
     )
     assert (result.kind, result.code) == ("refused", "write_in_progress")
     assert result.message == "Nothing was written: another write is in progress."

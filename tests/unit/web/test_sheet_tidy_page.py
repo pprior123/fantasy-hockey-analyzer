@@ -252,6 +252,26 @@ def test_keep_in_order_saves_consent_with_no_google_write() -> None:
     clean(after)
 
 
+def test_the_token_signs_the_previews_consent_rev() -> None:
+    """TO-R5 finding 1 at the route: a Keep from a preview taken before an "off"
+    leaves consent off, even though the confirm's own read comes after it."""
+    svc, sheet = live(tidy_tab(swapped=False))
+    c = client(svc)
+    html = c.get(PAGE).text
+    signer = URLSafeTimedSerializer(SETTINGS.session_secret, salt=TIDY_SALT)
+    assert signer.loads(token_in(html))["consent_rev"] == 0
+    assert "is in order. The app will keep it in order." in confirm(c, html, "keep").text
+    assert consent(svc) is not None
+    off = c.post(f"{PAGE}/consent", headers=ORIGIN, follow_redirects=True)
+    assert "Keep my tab in order is off." in off.text
+    again = confirm(c, html, "keep").text
+    assert "Nothing was saved: Keep my tab in order was turned off meanwhile" in again
+    assert consent(svc) is None
+    fresh = c.get(PAGE).text  # a new preview signs the new revision
+    assert signer.loads(token_in(fresh))["consent_rev"] == 1
+    assert sheet.writes == 0
+
+
 def test_a_bad_token_or_action_writes_nothing() -> None:
     svc, sheet = live(tidy_tab())
     c = client(svc)
@@ -259,8 +279,20 @@ def test_a_bad_token_or_action_writes_nothing() -> None:
     forged = c.post(PAGE, data={"token": "forged"}, follow_redirects=True)
     assert "That preview is too old: check it again." in forged.text
     signer = URLSafeTimedSerializer(SETTINGS.session_secret, salt=TIDY_SALT)
-    not_text = c.post(PAGE, data={"token": signer.dumps(7)}, follow_redirects=True)
-    assert "That preview is too old" in not_text.text
+    digest = signer.loads(token_in(html))["digest"]
+    for payload in (
+        7,
+        digest,  # the shape before TO-F7: a digest without the preview's revision
+        {"digest": digest},
+        {"digest": digest, "consent_rev": "0"},
+        {"digest": digest, "consent_rev": True},
+        {"digest": digest, "consent_rev": 0, "more": 1},
+    ):
+        for action in ("tidy", "keep"):
+            shaped = {"token": signer.dumps(payload), "action": action}
+            refused = c.post(PAGE, data=shaped, follow_redirects=True)
+            assert "That preview is too old" in refused.text, (payload, action)
+    assert consent(svc) is None
     odd = c.post(PAGE, data={"token": token_in(html), "action": "other"})
     assert odd.status_code == 400
     assert sheet.writes == 0

@@ -1,5 +1,6 @@
 """Repositories that count what they're asked, for write-nothing assertions."""
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fha.services.league_sheet import (
@@ -10,6 +11,7 @@ from fha.services.league_sheet import (
     confirm_row,
     load_bindings,
 )
+from fha.services.sheet_update import GENERATION
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import Repository
 
@@ -55,3 +57,19 @@ async def confirm(repo: Repository, tab: str, key: str, player_id: str) -> None:
     """``confirm_row`` under the tab's binding as stored now (a validated report's,
     in the app)."""
     await confirm_row(repo, tab, key, player_id, await current_binding(repo, tab))
+
+
+class AfterClaim(InMemoryRepository):
+    """Runs ``hook`` once, right after a write claims the generation (before its
+    last check)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hook: Callable[[], Awaitable[None]] | None = None
+
+    async def put_if(self, collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        await super().put_if(collection, doc_id, doc, version)
+        claimed = (collection, doc_id) == (COLLECTION, GENERATION) and doc.get("owner")
+        if claimed and self.hook is not None:
+            hook, self.hook = self.hook, None
+            await hook()

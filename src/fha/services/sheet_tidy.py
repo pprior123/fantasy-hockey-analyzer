@@ -17,7 +17,11 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
 Consent lives in the tab-bindings document beside the tab's ``tab_rev``, so it
 is saved by one compare-and-set that also checks the binding it was given for:
 the identity's team and ``tab_rev`` are the arrange snapshot's binding.
-Rebinding another tab leaves it standing (plan tab-order §0.9).
+Rebinding another tab leaves it standing (plan tab-order §0.9). A withdrawal
+bumps the document's ``consent_rev``, and both manual saves add consent only
+while it still holds the plan's snapshot's value, so a confirm in flight never
+turns consent back on (``consent_withdrawn``); it also bumps the write
+generation, so a claimed automatic arrange sends nothing (TO-R4 findings 1, 2).
 Every entry point but the withdrawal refuses while ``ARRANGE_ENABLED`` is False:
 turning consent off is always allowed. The spreadsheet ID itself is never
 stored, only its SHA-256.
@@ -27,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
@@ -35,8 +40,8 @@ from fha.services.clock import Clock
 from fha.services.documents import update_document
 from fha.services.league_sheet import (
     COLLECTION,
+    CONSENT_REV,
     TAB_BINDINGS,
-    BindingsChange,
     holds,
     move_row_bindings,
     tab_rev,
@@ -47,6 +52,7 @@ from fha.services.sheet_update import (
     WriteJournal,
     WriteResult,
     _storage_failed,
+    bump_generation,
 )
 from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet
 from fha.sources.league_sheet.source import LeagueSheetSource
@@ -54,9 +60,12 @@ from fha.sources.league_sheet.writer import BeforePost, LeagueSheetWriter
 from fha.sources.yahoo.models import LeagueSnapshot
 from fha.storage.repository import Repository, RepositoryError
 
+log = logging.getLogger(__name__)
+
 CONSENT = "arrange_consent"  # a field of the tab-bindings document
 DISABLED = "ordering isn't enabled yet"
 CHANGED = "the tab or your roster changed since the preview. Check the new preview."
+WITHDRAWN = "Keep my tab in order was turned off meanwhile, so it stays off"
 
 
 def spreadsheet_hash(spreadsheet_id: str) -> str:
@@ -167,15 +176,23 @@ async def consent_holds(
     return now is not None and _stored(doc) == now
 
 
-def _with_consent(identity: Identity, since: float) -> BindingsChange:
+class _Consent:
     """Consent for ``identity``, as a change made inside the update that checks every
     final key (``move_row_bindings``): that update writes nothing unless the tab is
-    still bound to the snapshot's team at its ``tab_rev``, which ``identity`` carries."""
+    still bound to the snapshot's team at its ``tab_rev``, which ``identity`` carries.
+    Consent is added only while the document's ``consent_rev`` is still ``rev`` (the
+    plan's snapshot's): after a withdrawal the rest of the update still lands, and
+    ``withdrawn`` says consent was left off (TO-R4 finding 1)."""
 
-    def add(doc: dict[str, Any]) -> dict[str, Any]:
-        return {**doc, CONSENT: {**asdict(identity), "since": since}}
+    def __init__(self, identity: Identity, since: float, rev: int) -> None:
+        self.identity, self.since, self.rev = identity, since, rev
+        self.withdrawn = False
 
-    return add
+    def __call__(self, doc: dict[str, Any]) -> dict[str, Any]:
+        self.withdrawn = int(doc.get(CONSENT_REV, 0)) != self.rev  # each try decides anew
+        if self.withdrawn:
+            return doc
+        return {**doc, CONSENT: {**asdict(self.identity), "since": self.since}}
 
 
 async def consent_for(
@@ -208,14 +225,37 @@ async def consent_stored(repo: Repository) -> bool:
 
 
 async def withdraw_consent(repo: Repository) -> bool:
-    """Turn "Keep my tab in order" off. True if consent was stored."""
+    """Turn "Keep my tab in order" off. True if consent was stored.
+
+    The same update bumps ``consent_rev``, whether or not consent was stored: a
+    Tidy confirm planned before this (a first consent included) then leaves consent
+    off. When consent was stored, the write generation is bumped after, so an
+    automatic arrange that has claimed it sends nothing. Consent is already off if
+    that bump fails: it is logged, not raised (TO-R4 findings 1, 2)."""
 
     def withdraw(doc: dict[str, Any] | None) -> dict[str, Any] | None:
-        if doc is None or CONSENT not in doc:
+        if doc is None:
             return None
-        return {k: v for k, v in doc.items() if k != CONSENT}
+        kept = {k: v for k, v in doc.items() if k != CONSENT}
+        return {**kept, CONSENT_REV: int(doc.get(CONSENT_REV, 0)) + 1}
 
-    return await update_document(repo, COLLECTION, TAB_BINDINGS, withdraw)
+    was_stored = False
+
+    def check(doc: dict[str, Any] | None) -> dict[str, Any] | None:
+        nonlocal was_stored
+        was_stored = doc is not None and CONSENT in doc  # each try decides anew
+        return withdraw(doc)
+
+    await update_document(repo, COLLECTION, TAB_BINDINGS, check)
+    if was_stored:
+        try:
+            await bump_generation(repo)
+        except RepositoryError as error:
+            log.warning(
+                "Keep my tab in order is off, but the write generation couldn't be moved (%s)",
+                type(error).__name__,
+            )
+    return was_stored
 
 
 # ---------------------------------------------------------------- the entry points
@@ -270,9 +310,10 @@ async def confirm_tidy(
     if not enabled():
         return _disabled()
     checked: Identity | None = None
+    consent: _Consent | None = None
 
     async def before_write(update: ArrangeUpdate) -> str | None:
-        nonlocal checked
+        nonlocal checked, consent
         identity = _update_identity(spreadsheet_id, update)
         if identity is None or digest(update, identity) != expected:
             return "tab_changed"
@@ -281,6 +322,7 @@ async def confirm_tidy(
         if not holds(await _bindings_doc(repo), identity.tab, update.sync.binding):
             return "tab_changed"
         checked = identity
+        consent = _Consent(identity, clock.now(), update.consent_rev)
         return None
 
     async def before_rebind(after: ParsedSheet) -> str | None:
@@ -289,8 +331,8 @@ async def confirm_tidy(
         return None if held else "binding_changed"
 
     def also(doc: dict[str, Any]) -> dict[str, Any]:
-        # the rebinds' update runs only after before_write passed, so checked is set
-        return _with_consent(cast(Identity, checked), clock.now())(doc)
+        # the rebinds' update runs only after before_write passed, so consent is set
+        return cast(_Consent, consent)(doc)
 
     result = await write_arrange(
         repo,
@@ -309,6 +351,8 @@ async def confirm_tidy(
         return replace(result, message=f"Nothing was written: {CHANGED}")
     if result.kind != "written" or result.code is not None:
         return result
+    if consent is not None and consent.withdrawn:
+        return replace(result, message=f"{result.message} {WITHDRAWN}.", code="consent_withdrawn")
     return replace(result, message=result.message + " The app will keep it in order.")
 
 
@@ -351,7 +395,13 @@ async def keep_in_order(
     same = identity is not None and digest(update, identity) == expected
     if plan.edits or plan.rebinds or identity is None or tab is None or not same:
         return WriteResult("refused", f"Nothing was saved: {CHANGED}", "tab_changed")
+    consent = _Consent(identity, clock.now(), update.consent_rev)
     try:
+        # again after the fresh plan: an attempt may have appeared during the read
+        # (TO-R4 finding 4)
+        blocked = await WriteJournal(repo, "manual", "arrange").blocker(clock.now())
+        if blocked is not None:
+            return WriteResult("refused", f"Nothing was saved: {BLOCKED[blocked]}.", blocked)
         conflicts = await move_row_bindings(
             repo,
             tab.name,
@@ -360,12 +410,14 @@ async def keep_in_order(
             update.hows,
             update.sync.binding,
             finals=update.finals,
-            also=_with_consent(identity, clock.now()),
+            also=consent,
         )
     except RepositoryError:
         return _storage_failed()
     if conflicts:
         return WriteResult("refused", f"Nothing was saved: {CHANGED}", "ordering_unverified")
+    if consent.withdrawn:
+        return WriteResult("refused", f"Nothing was saved: {WITHDRAWN}.", "consent_withdrawn")
     return WriteResult("up_to_date", f"{tab.name} is in order. The app will keep it in order.")
 
 

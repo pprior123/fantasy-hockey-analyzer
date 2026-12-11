@@ -13,6 +13,7 @@ from fha.services.free_agents import row_key
 from fha.services.league_sheet import (
     BINDING_REV,
     COLLECTION,
+    CONSENT_REV,
     TAB_BINDINGS,
     bind_tab,
     confirm_row,
@@ -20,6 +21,7 @@ from fha.services.league_sheet import (
 from fha.services.sheet_tidy import (
     CHANGED,
     CONSENT,
+    WITHDRAWN,
     confirm_tidy,
     consent_holds,
     keep_in_order,
@@ -27,7 +29,7 @@ from fha.services.sheet_tidy import (
     spreadsheet_hash,
     withdraw_consent,
 )
-from fha.services.sheet_update import WRITE_ATTEMPTS
+from fha.services.sheet_update import GENERATION, WRITE_ATTEMPTS
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
@@ -382,6 +384,34 @@ async def test_keep_in_order_refuses_while_an_attempt_is_unresolved() -> None:
     assert await consent(repo) is None
 
 
+async def test_keep_in_order_refuses_an_attempt_that_appears_during_its_fresh_read() -> None:
+    """TO-R4 finding 4: the blocker is checked again after the fresh plan."""
+    repo = await bound_repo()
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+    now = Clock().now()
+
+    class AttemptDuringRead(Reads):
+        async def fetch(self) -> Any:
+            await repo.put(
+                WRITE_ATTEMPTS,
+                "a1",
+                {"at": now, "deadline": now + 60, "source": "auto", "cells": 4, "kind": "arrange"},
+            )
+            return await super().fetch()
+
+    result = await keep_in_order(
+        repo,
+        Clock(),
+        AttemptDuringRead(live(ARRANGED, TAB_TWO)),
+        await snapshot(),
+        SHEET,
+        shown.digest or "",
+    )
+    assert (result.kind, result.code) == ("refused", "earlier_unknown")
+    assert await consent(repo) is None
+    assert set(await repo.all(WRITE_ATTEMPTS)) == {"a1"}
+
+
 async def test_keep_in_order_refuses_a_plan_with_a_problem_or_refusal() -> None:
     repo = InMemoryRepository()  # nothing bound
     result = await keep("x", live(ARRANGED, TAB_TWO), repo)
@@ -605,6 +635,90 @@ async def test_withdrawal_clears_consent() -> None:
         "Maple": TWO.team_key,
     }
     assert not await withdraw_consent(repo)  # nothing to withdraw
+
+
+async def test_withdrawal_bumps_consent_rev_and_with_consent_the_generation() -> None:
+    repo = await kept_repo()
+    assert await withdraw_consent(repo)
+    doc = await repo.get(COLLECTION, TAB_BINDINGS)
+    assert doc[CONSENT_REV] == 1
+    assert await repo.get(COLLECTION, GENERATION) == {"gen": 1}
+    # nothing stored: consent_rev still moves on (a first consent in flight stays
+    # off), the generation doesn't (no automatic arrange can be in flight)
+    assert not await withdraw_consent(repo)
+    assert (await repo.get(COLLECTION, TAB_BINDINGS))[CONSENT_REV] == 2
+    assert await repo.get(COLLECTION, GENERATION) == {"gen": 1}
+    assert not await withdraw_consent(InMemoryRepository())  # no bindings: nothing written
+
+
+async def test_withdrawal_leaves_a_claims_owner_and_deadline_alone() -> None:
+    repo = await kept_repo()
+    claim = {"gen": 4, "owner": "a1", "deadline": Clock().now() + 60}
+    await repo.put(COLLECTION, GENERATION, claim)
+    assert await withdraw_consent(repo)
+    assert await repo.get(COLLECTION, GENERATION) == {**claim, "gen": 5}
+
+
+async def test_a_failed_generation_bump_still_withdraws(caplog: pytest.LogCaptureFixture) -> None:
+    repo = await kept_repo()
+    real = repo.get_versioned
+
+    async def get_versioned(collection: str, doc_id: str) -> Any:
+        if doc_id == GENERATION:
+            raise RepositoryError("project fha-prod refused", detail="HTTP 503")
+        return await real(collection, doc_id)
+
+    repo.get_versioned = get_versioned  # type: ignore[method-assign]
+    assert await withdraw_consent(repo)
+    assert await consent(repo) is None
+    assert "the write generation couldn't be moved (RepositoryError)" in caplog.text
+
+
+async def test_a_withdrawal_during_a_tidy_write_leaves_consent_off() -> None:
+    """TO-R4 finding 1: consent active, the owner turns it off after the batch is
+    sent and before the rebinds settle: the rebinds settle, consent stays off."""
+    repo = await kept_repo()
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+    assert shown.consent
+
+    class ThenWithdraw(FakeLeagueSheetWriter):
+        async def write(self, tab: Any, edits: Any, **kwargs: Any) -> None:
+            await super().write(tab, edits, **kwargs)
+            assert await withdraw_consent(repo)
+
+    writer = ThenWithdraw()
+    result = await confirm_tidy(
+        repo,
+        Clock(),
+        Reads(live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO)),
+        writer,
+        await snapshot(),
+        SHEET,
+        shown.digest or "",
+    )
+    assert (result.kind, result.code, result.applied) == ("written", "consent_withdrawn", "yes")
+    assert result.message.endswith(f"{WITHDRAWN}.")
+    assert len(writer.writes) == 1
+    bound = await pinecone(repo)  # the rebinds settled
+    assert OLD_KEY not in bound
+    assert bound[NEW_KEY]["player_id"] == "2"
+    assert await consent(repo) is None
+    assert not await holds(repo, live(ARRANGED, TAB_TWO))
+
+
+async def test_a_withdrawal_before_keep_in_orders_update_leaves_consent_off() -> None:
+    repo = await interleaved("write")
+    shown = await preview(live(ARRANGED, TAB_TWO), repo)
+
+    async def withdraw() -> None:
+        await withdraw_consent(repo)
+
+    repo.between = withdraw
+    result = await keep(shown.digest, live(ARRANGED, TAB_TWO), repo)
+    assert repo.between is None
+    assert (result.kind, result.code) == ("refused", "consent_withdrawn")
+    assert result.message == f"Nothing was saved: {WITHDRAWN}."
+    assert await consent(repo) is None
 
 
 # ---------------------------------------------------------------- binding_rev

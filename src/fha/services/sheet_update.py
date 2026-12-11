@@ -326,6 +326,19 @@ async def _claim(repo: Repository, gen0: int, owner: str, now: float) -> str | N
     return verdict
 
 
+async def bump_generation(repo: Repository) -> None:
+    """Move the write generation on, leaving any owner and its deadline alone: a
+    claimed write then fails its last check (``generation_changed``) and sends
+    nothing, and its release still ends the claim. A write that read G0 before the
+    bump and hasn't claimed yet is refused too; it can be retried (TO-R4 finding 2)."""
+
+    def change(doc: Document | None) -> Document:
+        doc = doc if doc is not None else {"gen": 0}
+        return {**doc, "gen": doc["gen"] + 1}
+
+    await update_document(repo, COLLECTION, GENERATION, change)
+
+
 async def _still_claimed(repo: Repository, gen0: int, owner: str, clock: Clock) -> bool:
     """Whether ``owner`` still holds the claim on ``gen0``: the deadline is judged by
     the clock read after the document arrives, so a claim expiring during the read

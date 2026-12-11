@@ -91,6 +91,10 @@ REASONS = {
     "binding_changed": (
         "the order was written but not confirmed: your tab's binding changed during the write"
     ),
+    "consent_withdrawn": (
+        "the order was written, but Keep my tab in order was switched off during the write, "
+        "so it stays off"
+    ),
 }
 
 

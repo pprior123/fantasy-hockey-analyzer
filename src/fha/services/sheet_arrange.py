@@ -81,6 +81,9 @@ class ArrangeUpdate:
     finals: Mapping[str, str] = field(default_factory=dict)
     sheet: ParsedSheet | None = None  # the read planned from; None when ``problem`` is set
     gen: int = 0  # the write generation read just before that read (G0, plan §0.9)
+    # The bindings document's consent_rev in the one snapshot: a consent save made
+    # with this plan lands only while it is unchanged (TO-R4 finding 1).
+    consent_rev: int = 0
 
 
 async def prepare_arrange(
@@ -105,7 +108,9 @@ async def prepare_arrange(
     )
     sync = await _sync(repo, snapshot, sheet, reports)
     bindings = {} if sync.tab is None else bound.entries(sync.tab.name)
-    return replace(_arranged(sheet, sync, reports, bindings), gen=gen)
+    return replace(
+        _arranged(sheet, sync, reports, bindings), gen=gen, consent_rev=bound.consent_rev
+    )
 
 
 async def _sync(

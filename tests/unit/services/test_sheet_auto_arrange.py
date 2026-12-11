@@ -316,6 +316,44 @@ async def test_a_change_mid_check_stops_the_write(
     assert set(await app.repo.all(WRITE_ATTEMPTS)) == ({"other"} if change == "attempt" else set())
 
 
+@pytest.mark.parametrize("at", ["claim", "last_check"])
+async def test_a_withdrawal_after_the_consent_checks_sends_nothing(at: str) -> None:
+    """TO-R4 finding 2: a withdrawal that lands after the arrange's consent checks,
+    before its claim or during the last check's generation read, moves the write
+    generation on, so no batch goes out."""
+    app = await consented()
+    repo = app.repo
+    real_get, real_put = repo.get, repo.put
+    fired: list[str] = []
+
+    async def get(collection: str, doc_id: str) -> Any:
+        doc = await real_get(collection, doc_id)
+        if at == "last_check" and doc_id == GENERATION and doc and doc.get("owner") and not fired:
+            fired.append(at)  # the claim holds: this is _still_claimed's read
+            assert await withdraw_consent(repo)
+            doc = await real_get(collection, doc_id)  # the read completes after it
+        return doc
+
+    async def put(collection: str, doc_id: str, doc: Any) -> None:
+        await real_put(collection, doc_id, doc)
+        if at == "claim" and collection == WRITE_ATTEMPTS and not fired:
+            fired.append(at)  # the attempt is recorded; the claim comes next
+            assert await withdraw_consent(repo)
+
+    repo.get = get  # type: ignore[method-assign]
+    repo.put = put  # type: ignore[method-assign]
+    writer = FakeLeagueSheetWriter()
+    result = await run(app, Sheet(BEFORE, BEFORE, IN_ORDER), writer)
+    assert fired == [at]
+    assert result is not None
+    assert (result.kind, result.code) == ("arrange", "generation_changed")
+    assert writer.writes == []
+    assert await real_get(COLLECTION, TAB_BINDINGS) is not None
+    assert CONSENT not in (await real_get(COLLECTION, TAB_BINDINGS) or {})
+    assert (await real_get(COLLECTION, GENERATION) or {}).get("owner") is None  # released
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
+
+
 async def test_a_generation_moved_between_the_arrange_read_and_its_claim_sends_nothing() -> None:
     app = await consented()
 

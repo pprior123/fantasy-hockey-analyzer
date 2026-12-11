@@ -3290,3 +3290,24 @@ the owner sees the permutation before consenting to automatic ones.
 - A switch without a signed preview: the first permutation must be seen.
 
 Details and the review history: `docs/plans/tab-order.md` §0, §1, §4 and §5.
+
+## 2026-12-11 — Docs-only commits are batched, not pushed (the Vercel quota)
+
+**What.** Commits that change only docs (plans, review triage, implementation
+notes, DECISIONS, SPEC) are committed locally and pushed with the branch's
+next code commit or its final push. Reviewers check out a local commit by
+its sha: the team's worktrees share one object store. The rule is in the
+team's protocol (outside this repo).
+
+**Why.** Each push creates two Vercel deployments (the app and the demo),
+and the Hobby plan allows 100 a day. On 2026-12-10, 62 pushes (35 of them
+docs-only) used the quota up, so PR #36's previews and merge waited a day.
+
+**Alternatives.** A Vercel `ignoreCommand` skipping docs-only commits: Vercel
+counts a skipped build as a full deployment ("any canceled builds initiated
+using the ignore build step will still count towards your deployment
+quotas", vercel.com/docs/project-configuration/project-settings), so it saves
+build time, not quota. Turning off previews for feature branches
+(`git.deploymentEnabled`): it would remove the previews the merge gate
+checks. A paid plan: the owner declined. The owner chose batching
+(2026-12-11).

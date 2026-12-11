@@ -33,6 +33,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from fha.domain.engine import DEFAULT_TOP_N, DivisorMethod
 from fha.domain.matcher import Aliases
 from fha.domain.names import normalize_name
+from fha.services import sheet_tidy
 from fha.services.aliases import add_alias, load_aliases
 from fha.services.free_agents import (
     FreeAgentError,
@@ -67,12 +68,14 @@ from fha.services.match_review import (
 )
 from fha.services.settings import SettingsError, load_rating_settings, save_rating_settings
 from fha.services.sheet_auto import enabled, log_entries, set_enabled
+from fha.services.sheet_tidy import consent_holds, consent_stored
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.source import XlsxLeagueSheet
 from fha.sources.puckpedia import SalaryCsvError, parse_salary_csv
 from fha.storage.repository import Repository, RepositoryError
 from fha.web.app import render, services
 from fha.web.auth import same_origin
+from fha.web.context import Services
 from fha.web.data import NO_DATA, PageData, auto_writing_available, page_data
 from fha.web.format import ago
 
@@ -251,6 +254,8 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
     auto_enabled = getattr(request.state, "sheet_auto_enabled", None)
     if auto_writing and auto_enabled is None:
         auto_enabled = await enabled(svc.repo)
+    my_team_key = next((t.team_key for t in teams if t.is_mine), None)
+    tidy = await _tidy_state(svc, sheet, tab_bindings, my_team_key)
     auto_log = None
     if auto_writing:
         try:
@@ -276,7 +281,8 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
         suggestions=suggestions,
         teams=sorted(teams, key=lambda t: t.name),
         team_names=team_names,
-        my_team_key=next((t.team_key for t in teams if t.is_mine), None),
+        my_team_key=my_team_key,
+        **tidy,
         reports=[r for r in (data.reports if data else []) if r.team_key is not None],
         tab_reviews=_tab_reviews(data, aliases) if data else {},
         listed_rows=listed_rows,
@@ -299,6 +305,33 @@ async def admin(request: Request, flash: str | None = None, q: str | None = None
         auto_log=auto_log,
         auto_now=svc.clock.now(),
     )
+
+
+async def _tidy_state(
+    svc: Services, sheet: Any, tab_bindings: dict[str, str], team_key: str | None
+) -> dict[str, bool]:
+    """Tidy my tab's link and the "Keep my tab in order" switch (plan tab-order §0.5,
+    §0.6). The link needs arranging enabled, writing on and the live sheet. The
+    switch shows while a consent record is stored, the flag off included, since it
+    only turns consent off; ``consent_on``: it still holds for the stored sheet."""
+    tidy_link = (
+        sheet_tidy.enabled()
+        and sheet is not None
+        and team_key is not None
+        and svc.sheet_writer is not None
+        and svc.spreadsheet_id is not None
+    )
+    stored = await consent_stored(svc.repo)
+    tab = next((tab for tab, key in tab_bindings.items() if key == team_key), None)
+    on = (
+        stored
+        and sheet is not None
+        and tab is not None
+        and team_key is not None
+        and svc.spreadsheet_id is not None
+        and await consent_holds(svc.repo, svc.spreadsheet_id, sheet, tab, team_key)
+    )
+    return {"tidy_link": tidy_link, "consent_stored": stored, "consent_on": on}
 
 
 def _tab_reviews(data: PageData, aliases: Aliases) -> dict[str, TabReview]:

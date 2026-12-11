@@ -11,7 +11,7 @@ docs/plans/tab-order.md §0.5, §0.6; TO-4a). The services only: the page is TO-
 - ``keep_in_order`` (a tab already in order): the same re-read and digest, then
   consent, with no Google write, in the same update that checks every final
   key (plan tab-order §0.9, F2): no confirm can land between the two.
-- ``consent_holds`` and ``withdraw_consent``.
+- ``consent_holds``, ``consent_stored`` and ``withdraw_consent``.
 
 Consent lives in the tab-bindings document beside the tab's ``tab_rev``, so it
 is saved by one compare-and-set that also checks the binding it was given for:
@@ -175,6 +175,11 @@ def _with_consent(identity: Identity, since: float) -> BindingsChange:
         return {**doc, CONSENT: {**asdict(identity), "since": since}}
 
     return add
+
+
+async def consent_stored(repo: Repository) -> bool:
+    """A consent record is stored, whether or not it still holds (Admin's switch)."""
+    return CONSENT in await _bindings_doc(repo)
 
 
 async def withdraw_consent(repo: Repository) -> bool:

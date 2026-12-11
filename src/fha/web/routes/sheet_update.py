@@ -35,8 +35,10 @@ from fha.services.sheet_auto import (
     record_manual_attempt_outcome,
 )
 from fha.services.sheet_update import (
+    BLOCKED,
     WRITE_ATTEMPTS,
     WriteJournal,
+    attempt_blocker,
     has_unresolved_attempt,
     prepare_update,
     write_update,
@@ -107,9 +109,17 @@ async def sheet_update_page(request: Request) -> HTMLResponse:
     writing = svc.sheet_writer is not None
     ready = writing and update.plan is not None and update.plan.ok and update.plan.edits
     attempt_warning = None
+    ordering_blocked = False
     if writing:
         try:
-            if has_unresolved_attempt(await svc.repo.all(WRITE_ATTEMPTS), svc.clock.now()):
+            attempts = await svc.repo.all(WRITE_ATTEMPTS)
+            now = svc.clock.now()
+            # An unresolved ordering write refuses the confirm (plan tab-order §0.6), so
+            # the preview says so and offers no confirm; a sync one only warns.
+            if attempt_blocker("sync", attempts, now) == "arrange_unconfirmed":
+                ordering_blocked = True
+                attempt_warning = f"{BLOCKED['arrange_unconfirmed'].capitalize()}: check the tab."
+            elif has_unresolved_attempt(attempts, now):
                 attempt_warning = (
                     "An earlier write's outcome isn't known yet: check the tab before confirming."
                 )
@@ -120,7 +130,8 @@ async def sheet_update_page(request: Request) -> HTMLResponse:
         request,
         update=update,
         writing=writing,
-        token=_confirmer(request).dumps(update.digest) if ready else None,
+        token=_confirmer(request).dumps(update.digest) if ready and not ordering_blocked else None,
+        ordering_blocked=ordering_blocked,
         note=note,
         read_ago=ago(svc.clock.now() - read_at) if read_at is not None else None,
         yahoo_ago=data.refreshed_label,

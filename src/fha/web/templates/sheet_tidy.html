@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% macro money(v) %}{% if v is none %}—{% else %}{{ "-" if v is number and v < 0 else "" }}${{ "{:,}".format(v|abs if v is number else v) }}{% endif %}{% endmacro %}
+{% macro cell(v) %}{% if v is none %}<span class="muted">(blank)</span>{% elif v is number %}{{ money(v) }}{% else %}{{ v }}{% endif %}{% endmacro %}
+{% block content %}
+{% if flash %}
+<p class="admin-flash {{ 'good' if flash.kind == 'ok' else 'error' }}" role="status">{{ flash.text }}</p>
+{% endif %}
+<p><a href="/admin#sheet">← Admin</a></p>
+
+{% if error %}
+<p class="card warn">{{ error }}</p>
+{% else %}
+<section class="card" id="tidy">
+  <h2>Tidy my tab{% if tab %}: {{ tab.name }}{% endif %}</h2>
+  <p class="muted">Sheet read just now · Yahoo data from {{ yahoo_ago }}. Players are ordered C, LW, RW, D, G, highest salary first, and their name, position and team are written as the app writes them. Salaries and the IR rows' players stay as they are.</p>
+  {% if shown.consent %}<p class="good">Keep my tab in order is on.</p>{% endif %}
+
+  {% if shown.problem %}
+  <p class="bad">{{ shown.problem }}</p>
+  {% elif plan.refusals %}
+  <div class="card warn">
+    <p><strong>Can't tidy the tab yet:</strong></p>
+    <ul>{% for r in plan.refusals %}<li>{{ r }}</li>{% endfor %}</ul>
+  </div>
+  {% elif not plan.edits %}
+  <p class="good">Your tab is in order. Nothing to change.</p>
+  {% if token and not shown.consent %}
+  <form method="post" action="/admin/sheet/tidy">
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="action" value="keep">
+    <button type="submit" class="btn">Keep in order</button>
+  </form>
+  <p class="muted">Nothing is written now. After each roster check, the app puts the tab back in this order when it has nothing else to change. Turn it off in Admin.</p>
+  {% endif %}
+  {% else %}
+  <h3>Changes</h3>
+  <ul>
+    {% for c in plan.changes %}
+    <li>{% if c.action == "move" %}Move <strong>{{ c.name }}</strong> (row {{ c.from_row }} → {{ c.to_row }})
+      {% elif c.from_row == c.to_row %}Tidy <strong>{{ c.name }}</strong> (row {{ c.from_row }})
+      {% else %}Tidy and move <strong>{{ c.name }}</strong> (row {{ c.from_row }} → {{ c.to_row }}){% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% if pinned %}
+  <p>Pinned, not moved: {% for r in pinned %}row {{ r.row }} ({{ money(r.salary) }}){{ ", " if not loop.last }}{% endfor %}.</p>
+  {% endif %}
+  <h3>Cells</h3>
+  <table class="table">
+    <thead><tr><th>Cell</th><th>Now</th><th>After</th></tr></thead>
+    <tbody>
+      {% for e in plan.edits %}<tr><td>{{ e.column }}{{ e.row }}</td><td>{{ cell(e.old) }}</td><td>{{ cell(e.new) }}</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  <p class="muted">Other columns in these rows are left as they are. Rows are never added or removed, and PAYROLL doesn't change.</p>
+  {% if token %}
+  <form method="post" action="/admin/sheet/tidy">
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="action" value="tidy">
+    <button type="submit" class="btn">Tidy and keep in order ({{ plan.edits|length }} cells)</button>
+  </form>
+  <p class="muted">The sheet and your Yahoo roster are read again first; if either changed, nothing is written and you see the new preview. Then the app keeps the tab in order; turn that off in Admin.</p>
+  {% endif %}
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

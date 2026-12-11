@@ -70,6 +70,9 @@
     <button type="submit" class="btn">Write these {{ plan.edits|length }} cells to {{ update.tab.name }}</button>
   </form>
   <p class="muted">The sheet is read again first; if it or your roster changed, nothing is written and you see the new preview.</p>
+  {% elif ordering_blocked %}
+  <button type="button" class="btn" disabled>Write these {{ plan.edits|length }} cells to {{ update.tab.name }}</button>
+  <p class="muted">Check the tab, then come back: the confirm returns once the ordering write is settled.</p>
   {% else %}
   <p class="warn">Writing to the sheet is off, so apply these edits by hand.</p>
   {% endif %}

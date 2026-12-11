@@ -803,6 +803,18 @@ as sub-second; §0.9 corrected) and the collateral `generation_changed` refusals
     Tidied your tab (N cells)" (Admin log); N > 0 keeps "Ordered your tab: N rows moved".
   - Known limit, accepted: with an upload-shaped cache, Admin's switch shows "on hold" (it checks the stored copy)
     while the automatic check arranges; it corrects itself once a live read replaces the cache. TO-6 documents it.
+- **TO-F7 (done, `022390f`, comments `ef4c33f`), accepted by team-lead:**
+  - The Tidy token signs `{"digest", "consent_rev"}` (the preview's); a bare digest, a missing or extra key, or a
+    non-integer revision is refused as too old. `confirm_tidy` and `keep_in_order` take `consent_rev` and `_Consent`
+    uses it; the digest is unchanged.
+  - `journaled_write`'s last check: the attempt blocker, then `_claim_deadline` (owner and `gen`; replaces
+    `_still_claimed`), a lost claim answering `generation_changed` without calling the caller; then the caller's
+    `before_post`; then the deadline, judged by a clock read after it. Manual sync and Tidy pass no `before_post`.
+  - `consent_for` also requires the document's `consent_rev` to equal the plan's (catches off-then-on).
+  - Accepted consequences: a healthy withdrawal before the last check logs `generation_changed` (the bump is seen
+    first), not `consent_off`; `consent_off` shows when the bump failed or hasn't landed. TO-6's SPEC text must not
+    promise `consent_off` there. An attempt recorded during the caller's `before_post` is no longer seen before the
+    send; only an unclaimed (legacy) writer could do that, since a claiming writer is refused by the held claim.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

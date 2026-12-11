@@ -627,6 +627,24 @@ Both TO-R5 findings closed; the reviewer's TO-R5 reproductions rerun and pass; z
 and Tidy keep their attempt and claim guards; the deadline is sampled after the final awaited check. The accepted
 send cutoff is the final consent snapshot. Nothing to triage. Next: TO-6.
 
+### TO-R7 (narrow re-check of TO-6, quality-mgr, 2026-12-10, at `544b92d`): changes needed, 2 Medium + 5 Low
+
+All documentation except finding 7 (one test assertion). The flag and the write gates are correct. team-lead
+checked findings 1 and 2 against the code (`sheet_tidy.py:360-399`: a Tidy confirm refused `tab_changed` returns
+before any consent outcome; `sheet_tidy.py:186-193`: Admin's `consent_held` compares the stored record with the
+current identities, so a hold clears when they return; `sheet_auto.py:459`: the sync write doesn't depend on
+consent). All accepted.
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | Medium | SPEC says the next check after "off" sends nothing, and that an older Tidy confirm still writes. | Say: "off" stops automatic arranging; automatic updates continue under Auto-update my tab; an older Tidy confirm is refused ("the tab changed since it was read") if its read began before the withdrawal's generation bump landed, and otherwise writes and leaves consent off; the bump only follows a stored consent and can fail. SPEC and DECISIONS. TO-F8. |
+| 2 | Medium | SPEC says "on hold" lasts until a new Tidy confirm; a hold clears on its own when the identities return. | Say: on hold while any identity differs; it holds again if they return; the tab's binding revision (unbind and rebind, even to the same team) ends it for good, needing a new confirm. TO-F8. |
+| 3 | Low | "Checks every salary exactly" overstates the read-back. | Every edited cell, each written salary exactly, PAYROLL unchanged, a clean re-plan. TO-F8. |
+| 4 | Low | "Every reason" and the sort and attempt rules are loose. | The preview lists the first group of refusals (the final-key ones only when that group is empty); the confirm reports the first. Both Tidy actions refuse any unresolved attempt, sync included ("an earlier write's outcome isn't known yet"). Sort: by the position Tidy writes (Yahoo's first position), then salary, then name. TO-F8. |
+| 5 | Low | The two-read cost lacks its condition. | Two reads when arrange planning runs (a sync refusal ends on the first), normally three for a verified write. SPEC and DECISIONS. TO-F8. |
+| 6 | Low | Plan §0.1 still says `ARRANGE_ENABLED = False`. | State True, and what False does. TO-F8. |
+| 7 | Low | The writer-off route test posts only `action=tidy`. | Add a signed Keep POST: 404, no consent. TO-F8. |
+
 ## 5. Implementation notes
 
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does

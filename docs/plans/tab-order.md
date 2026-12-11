@@ -187,7 +187,8 @@ that's not needed anymore".
      roster changes can delay it. Recorded in DECISIONS.
    - Any unresolved attempt, of either kind, blocks both, as today.
    - With the switch off, nothing changes, fast path included.
-   - Banner and log: "Ordered your tab: N rows moved" or the reason.
+   - Banner and log: "Ordered your tab: N rows moved", "Tidied your tab (N cells)" when no row moved, or the
+     reason.
 8. **Unchanged:** roster sync's plan and digest, the cached no-change path, and SPEC §4a's other rules. **Changed
    for sync (TO-R1, TO-S2):** its write takes part in the write generation (§0.9), so it gains two refusals, "another
    write is in progress" and "the tab changed since it was read"; its lost-answer check reads values only (TO-3b);
@@ -761,6 +762,23 @@ the banner; the missing-team test asserts `problem_no_team` and zero live reads)
     another document; a small window remains).
   - The page flashes `consent_withdrawn` as an error with the service's message (not pinned by a route test).
   - The residual window after the last check is accepted (§0.9 "Withdrawing consent").
+- **TO-F6 (done, `d16badc`), accepted by team-lead:** `sheet_tidy.consent_may_hold(repo, spreadsheet_id, sheet, tab,
+  team_key)` for the cached path. A stored tab with no Google tab ID (an Admin `.xlsx` upload) neither proves nor voids
+  consent: the spreadsheet hash, the binding's tab and team, and `tab_rev` decide, and the check then reads fresh. A
+  cache with tab IDs keeps the strict `consent_holds`.
+  - A recreated tab behind an upload cache costs 2 Google reads and logs `consent_off` once (the arrange's own
+    `consent_for` answers, so the code precedence holds); the fresh read replaces the cache, so later checks end on
+    the strict cached check. A cache with tab IDs returns None silently in the same case, as before: the two paths
+    differ on purpose.
+  - An unproven consent with sync refusals and no changes tries no arrange (None), as for stored consent.
+  - The `entries[tab] == team_key` check in `consent_may_hold` is belt-and-braces (a rebind also bumps `tab_rev`),
+    mirroring `_identity`.
+  - Admin reads `load_bindings` once; `Bindings` carries the `CONSENT` record (constant moved to `league_sheet`);
+    `_tidy_state` is pure. `consent_stored` is gone.
+  - A written arrange with `code is None` and `moved == 0` reads "Tidied your tab (N cells)." (banner) and "·
+    Tidied your tab (N cells)" (Admin log); N > 0 keeps "Ordered your tab: N rows moved".
+  - Known limit, accepted: with an upload-shaped cache, Admin's switch shows "on hold" (it checks the stored copy)
+    while the automatic check arranges; it corrects itself once a live read replaces the cache. TO-6 documents it.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

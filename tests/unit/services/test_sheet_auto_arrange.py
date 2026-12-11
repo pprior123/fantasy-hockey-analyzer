@@ -340,7 +340,7 @@ async def test_a_withdrawal_after_the_consent_checks_sends_nothing(at: str) -> N
     async def get(collection: str, doc_id: str) -> Any:
         doc = await real_get(collection, doc_id)
         if at == "last_check" and doc_id == GENERATION and doc and doc.get("owner") and not fired:
-            fired.append(at)  # the claim holds: this is _still_claimed's read
+            fired.append(at)  # the claim holds: this is the last check's generation read
             assert await withdraw_consent(repo)
             doc = await real_get(collection, doc_id)  # the read completes after it
         return doc

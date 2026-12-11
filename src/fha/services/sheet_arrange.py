@@ -81,8 +81,9 @@ class ArrangeUpdate:
     finals: Mapping[str, str] = field(default_factory=dict)
     sheet: ParsedSheet | None = None  # the read planned from; None when ``problem`` is set
     gen: int = 0  # the write generation read just before that read (G0, plan §0.9)
-    # The bindings document's consent_rev in the one snapshot: a consent save made
-    # with this plan lands only while it is unchanged (TO-R4 finding 1).
+    # The bindings document's consent_rev in the one snapshot: the automatic
+    # arrange sends only while it is unchanged; a manual consent save checks the
+    # preview's revision instead (TO-R4 finding 1, TO-R5 findings 1 and 2).
     consent_rev: int = 0
 
 

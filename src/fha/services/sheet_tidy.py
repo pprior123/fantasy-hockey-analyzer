@@ -20,9 +20,11 @@ is saved by one compare-and-set that also checks the binding it was given for:
 the identity's team and ``tab_rev`` are the arrange snapshot's binding.
 Rebinding another tab leaves it standing (plan tab-order §0.9). A withdrawal
 bumps the document's ``consent_rev``, and both manual saves add consent only
-while it still holds the plan's snapshot's value, so a confirm in flight never
-turns consent back on (``consent_withdrawn``); it also bumps the write
-generation, so a claimed automatic arrange sends nothing (TO-R4 findings 1, 2).
+while it still holds the preview's value (signed in the confirm token), so a
+confirm in flight never turns consent back on (``consent_withdrawn``). The
+automatic arrange's last check reads consent and requires its plan's
+``consent_rev``, so it sends nothing after a withdrawal; the withdrawal also
+bumps the write generation, a second guard (TO-R4 findings 1, 2; TO-R5).
 Every entry point but the withdrawal refuses while ``ARRANGE_ENABLED`` is False:
 turning consent off is always allowed. The spreadsheet ID itself is never
 stored, only its SHA-256.

@@ -1,4 +1,12 @@
-"""Run a guarded tab update for an unchecked, saved Yahoo generation."""
+"""Run a guarded tab update for an unchecked, saved Yahoo generation.
+
+With "Keep my tab in order" on and holding for the owner's tab (plan
+docs/plans/tab-order.md §0.7), a check that roster sync has nothing to write
+for goes on to arrange the tab: one batch per check, sync first. The arrange
+journals as ``auto``/``arrange`` through ``write_arrange`` (its own fresh read,
+with ``G0`` read just before it, §0.9) and re-checks the flag, consent and the
+generation's eligibility before writing and in the last check before sending.
+"""
 
 from __future__ import annotations
 
@@ -8,24 +16,37 @@ import secrets
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, cast
 
 from fha.domain.sheet_update import Change, TabRow
+from fha.services import sheet_tidy
 from fha.services.clock import Clock
 from fha.services.free_agents import row_key
 from fha.services.league_sheet import load_league_sheet, read_league_sheet
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as CONFIG
+from fha.services.sheet_arrange import ArrangeUpdate, write_arrange
+from fha.services.sheet_tidy import (
+    Identity,
+    consent_for,
+    consent_holds,
+    consent_may_hold,
+    identity_holds,
+)
 from fha.services.sheet_update import (
+    BLOCKED,
     WRITE_ATTEMPTS,
+    AttemptKind,
     AttemptSource,
     SheetUpdate,
     WriteJournal,
     WriteResult,
+    attempt_kind,
+    has_unresolved_attempt,
     prepare_update,
     write_update,
 )
-from fha.sources.league_sheet.models import LeagueSheetError
+from fha.sources.league_sheet.models import LeagueSheetError, ParsedSheet, ParsedTab
 from fha.sources.league_sheet.source import LeagueSheetSource
 from fha.sources.league_sheet.writer import LeagueSheetWriter
 from fha.sources.yahoo.models import LeagueSnapshot
@@ -45,7 +66,7 @@ log = logging.getLogger(__name__)
 Outcome = Literal["written", "skipped", "failed", "unknown"]
 
 REASONS = {
-    "earlier_unknown": "an earlier write's outcome isn't known yet",
+    **BLOCKED,
     "expired_attempt": "an earlier write's outcome is unknown. Check the tab",
     "no_sheet": "no league sheet has been read yet",
     "problem_no_team": "your team isn't in the Yahoo data",
@@ -67,6 +88,19 @@ REASONS = {
     "not_sent": "the write couldn't be sent",
     "lost_answer": "Google's answer was lost and the result couldn't be verified",
     "unverified": "the write went through but couldn't be verified",
+    # arranging the tab (plan tab-order §0.7); a planner's refusal is its own text
+    "arrange_off": "ordering isn't enabled yet",
+    "consent_off": "Keep my tab in order was switched off or no longer holds for your tab",
+    "ordering_unverified": (
+        "the order was written but not confirmed: a row's binding changed during the write"
+    ),
+    "binding_changed": (
+        "the order was written but not confirmed: your tab's binding changed during the write"
+    ),
+    "consent_withdrawn": (
+        "the order was written, but Keep my tab in order was switched off during the write, "
+        "so it stays off"
+    ),
 }
 
 
@@ -82,6 +116,9 @@ class AutoUpdate:
     payroll_after: int | None = None
     attempt_id: str | None = None
     roster_date: str | None = None  # Yahoo's date for the fresh roster the update used
+    release_failed: bool = False  # the write generation's claim stays until its deadline
+    kind: AttemptKind = "sync"  # "arrange": an ordering write (or its skip)
+    moved: int = 0  # an arrange's players whose row changed
 
 
 async def enabled(repo: Repository) -> bool:
@@ -100,10 +137,6 @@ async def checked_generation(repo: Repository) -> float | None:
 
 async def mark_checked(repo: Repository, fetched_at: float) -> None:
     await repo.put(AUTO_STATE, "last", {"fetched_at": fetched_at})
-
-
-def has_unresolved_attempt(attempts: Mapping[str, Document], now: float) -> bool:
-    return any(attempt["deadline"] > now for attempt in attempts.values())
 
 
 async def _ordered_log(repo: Repository) -> list[tuple[str, Document]]:
@@ -126,6 +159,9 @@ async def log_entries(repo: Repository) -> list[AutoUpdate]:
             if doc_id.startswith(ATTEMPT_PREFIX)
             else None,
             roster_date=doc.get("roster_date"),
+            release_failed=doc.get("release_failed", False),
+            kind=doc.get("kind", "sync"),
+            moved=doc.get("moved", 0),
         )
         for doc_id, doc in await _ordered_log(repo)
     ]
@@ -158,6 +194,10 @@ async def _record_log(repo: Repository, result: AutoUpdate) -> None:
     }
     if result.roster_date is not None:
         doc["roster_date"] = result.roster_date
+    if result.release_failed:
+        doc["release_failed"] = True
+    if result.kind == "arrange":
+        doc.update(kind="arrange", moved=result.moved)
     if result.outcome == "written":
         doc.update(changes=list(result.changes), payroll_after=result.payroll_after)
     await repo.put(AUTO_LOG, doc_id, doc)
@@ -211,10 +251,16 @@ async def auto_update(
     *,
     fetched_at: float,
     started: float,
+    spreadsheet_id: str | None = None,
 ) -> AutoUpdate | None:
-    """Check one saved generation and report its automatic update, if any."""
+    """Check one saved generation and report its automatic update, if any.
+
+    ``spreadsheet_id`` (``LEAGUE_SHEET_ID``) is what consent to keep the tab in
+    order is checked against; without it the tab is never arranged."""
     try:
-        result = await _run_update(repo, clock, refresh, source, writer, fetched_at, started)
+        result = await _run_update(
+            repo, clock, refresh, source, writer, fetched_at, started, spreadsheet_id
+        )
     except RepositoryError as error:
         log.warning("Automatic sheet update storage failed (%s)", type(error).__name__)
         result = AutoUpdate(clock.now(), "failed", "storage_failed", REASONS["storage_failed"])
@@ -223,11 +269,11 @@ async def auto_update(
 
 
 async def record_manual_attempt_outcome(
-    repo: Repository, clock: Clock, result: WriteResult
+    repo: Repository, clock: Clock, result: WriteResult, kind: AttemptKind = "sync"
 ) -> None:
     """Keep a definite manual result when its journal record had to stay behind."""
     if result.attempt_cleanup_failed and result.attempt_id is not None:
-        await _save_result(repo, _write_outcome(clock, result, source="manual"))
+        await _save_result(repo, _write_outcome(clock, result, source="manual", kind=kind))
 
 
 async def _save_result(repo: Repository, result: AutoUpdate | None) -> None:
@@ -246,6 +292,7 @@ async def _run_update(
     writer: LeagueSheetWriter,
     fetched_at: float,
     started: float,
+    spreadsheet_id: str | None,
 ) -> AutoUpdate | None:
     def skipped(code: str, refusal: str | None = None) -> AutoUpdate:
         return AutoUpdate(clock.now(), "skipped", code, _reason(code, refusal, ()))
@@ -274,6 +321,7 @@ async def _run_update(
                     source=attempt["source"],
                     cells=attempt["cells"],
                     attempt_id=attempt_id,
+                    kind=attempt_kind(attempt),
                 ),
             )
 
@@ -291,7 +339,16 @@ async def _run_update(
     log.info("Automatic sheet update read the Yahoo rosters dated %s", rosters.date)
     snapshot = replace(cached.snapshot, teams=rosters.teams)
     result = await _update_from(
-        repo, clock, refresh, source, writer, snapshot, attempts, fetched_at, started
+        repo,
+        clock,
+        refresh,
+        source,
+        writer,
+        snapshot,
+        attempts,
+        fetched_at,
+        started,
+        spreadsheet_id,
     )
     return None if result is None else replace(result, roster_date=rosters.date)
 
@@ -306,12 +363,27 @@ async def _update_from(
     attempts: Mapping[str, Document],
     fetched_at: float,
     started: float,
+    spreadsheet_id: str | None,
 ) -> AutoUpdate | None:
-    """Plan against the sheet from ``snapshot`` (fresh rosters) and write if clean."""
+    """Plan against the sheet from ``snapshot`` (fresh rosters) and write if clean;
+    with consent, arrange the tab when sync has nothing to write (§0.7)."""
 
     def skipped(code: str, refusal: str | None = None) -> AutoUpdate:
         return AutoUpdate(clock.now(), "skipped", code, _reason(code, refusal, ()))
 
+    async def keeping(
+        sheet: ParsedSheet, tab: ParsedTab | None, *, stored: bool = False
+    ) -> str | None:
+        return await _keeping(repo, spreadsheet_id, snapshot, sheet, tab, stored=stored)
+
+    async def arrange(spreadsheet: str) -> AutoUpdate | None:
+        return await _arrange(
+            repo, clock, refresh, source, writer, snapshot, spreadsheet, fetched_at, started
+        )
+
+    # the stored copy has no Google tab ID (an Admin upload's) and the other
+    # identities hold: the fresh read settles consent (TO-R4 finding 3)
+    unproven: str | None = None
     if not attempts:
         stored = await load_league_sheet(repo)
         if stored is None:
@@ -321,8 +393,12 @@ async def _update_from(
             preview = await prepare_update(repo, snapshot, sheet)
             if preview.problem_code is not None:
                 return skipped(preview.problem_code)
+            # no cached "already arranged": with consent, every check reads fresh (§0.7)
             if preview.plan is None or not preview.plan.changes:
-                return None
+                if (hoped := await keeping(sheet, preview.tab, stored=True)) is None:
+                    return None
+                if preview.tab is not None and preview.tab.sheet_id is None:
+                    unproven = hoped
     try:
         sheet = await read_league_sheet(repo, source, clock)
     except LeagueSheetError:
@@ -333,8 +409,20 @@ async def _update_from(
     preview = await prepare_update(repo, snapshot, sheet)
     if preview.problem_code is not None:
         return skipped(preview.problem_code)
-    if preview.plan is None or not preview.plan.changes:
+    if preview.plan is None:
         return None
+    if (preview.plan.refusals or not preview.plan.changes) and (
+        spreadsheet := await keeping(sheet, preview.tab)
+    ) is not None:
+        # with consent, a refusal is logged before the no-change branch, and no
+        # arrange is tried; with nothing to write, the tab is arranged
+        if preview.plan.refusals:
+            return skipped("refusal", preview.plan.refusals[0])
+        return await arrange(spreadsheet)
+    if not preview.plan.changes:
+        # consent was hoped for but not proven: the arrange's own check reports
+        # it (consent_off for a recreated tab) and sends nothing
+        return None if unproven is None or preview.plan.refusals else await arrange(unproven)
     if preview.plan.refusals:
         return skipped("refusal", preview.plan.refusals[0])
     if not preview.plan.edits:
@@ -347,11 +435,7 @@ async def _update_from(
     roster = {entry.player.player_id for entry in mine.roster}
 
     async def eligibility_issue() -> str | None:
-        if not await refresh.eligible(fetched_at):
-            return "superseded"
-        if not await enabled(repo):
-            return "switched_off"
-        return None
+        return await _eligibility_issue(repo, refresh, fetched_at)
 
     async def before_post() -> str | None:
         try:
@@ -387,8 +471,104 @@ async def _update_from(
     return _write_outcome(clock, result, source="auto", unidentified=unidentified)
 
 
+async def _eligibility_issue(
+    repo: Repository, refresh: RefreshService, fetched_at: float
+) -> str | None:
+    if not await refresh.eligible(fetched_at):
+        return "superseded"
+    if not await enabled(repo):
+        return "switched_off"
+    return None
+
+
+async def _keeping(
+    repo: Repository,
+    spreadsheet_id: str | None,
+    snapshot: LeagueSnapshot,
+    sheet: ParsedSheet,
+    tab: ParsedTab | None,
+    *,
+    stored: bool = False,
+) -> str | None:
+    """The spreadsheet ID, if arranging is on and consent holds for the owner's tab
+    in ``sheet`` (may hold, for a ``stored`` copy: ``consent_may_hold``); else None.
+    The flag is read first, with no I/O: while it is off nothing else is checked."""
+    mine = snapshot.my_team
+    if not sheet_tidy.enabled() or spreadsheet_id is None or tab is None or mine is None:
+        return None
+    check = consent_may_hold if stored else consent_holds
+    held = await check(repo, spreadsheet_id, sheet, tab.name, mine.team_key)
+    return spreadsheet_id if held else None
+
+
+async def _arrange(
+    repo: Repository,
+    clock: Clock,
+    refresh: RefreshService,
+    source: LeagueSheetSource,
+    writer: LeagueSheetWriter,
+    snapshot: LeagueSnapshot,
+    spreadsheet_id: str,
+    fetched_at: float,
+    started: float,
+) -> AutoUpdate | None:
+    """Arrange the owner's tab in this check's one batch (§0.7), from
+    ``write_arrange``'s own fresh read (``G0`` just before it, §0.9) and this
+    check's fresh roster (no second Yahoo fetch)."""
+    planned: ArrangeUpdate | None = None
+    checked: Identity | None = None
+
+    async def issue(update: ArrangeUpdate) -> str | Identity:
+        """The code refusing the write, or the identities consent holds for."""
+        if not sheet_tidy.enabled():
+            return "arrange_off"
+        if (code := await _eligibility_issue(repo, refresh, fetched_at)) is not None:
+            return code
+        identity = await consent_for(repo, spreadsheet_id, update)
+        return "consent_off" if identity is None else identity
+
+    async def before_write(update: ArrangeUpdate) -> str | None:
+        nonlocal planned, checked
+        if isinstance(found := await issue(update), str):
+            return found
+        if has_unresolved_attempt(await repo.all(WRITE_ATTEMPTS), clock.now()):
+            return "earlier_unknown"
+        planned, checked = update, found
+        return None
+
+    async def before_post() -> str | None:
+        try:  # write_arrange checks before_write first, so planned is set
+            found = await issue(cast(ArrangeUpdate, planned))
+        except RepositoryError:
+            return "storage_failed"
+        return found if isinstance(found, str) else None
+
+    async def before_rebind(after: ParsedSheet) -> str | None:
+        held = checked is not None and await identity_holds(repo, spreadsheet_id, after, checked)
+        return None if held else "binding_changed"
+
+    result = await write_arrange(
+        repo,
+        clock,
+        source,
+        writer,
+        snapshot,
+        by="auto",
+        before_write=before_write,
+        before_rebind=before_rebind,
+        before_post=before_post,
+        deadline=started + SEND_BUDGET,
+    )
+    return _write_outcome(clock, result, source="auto", kind="arrange")
+
+
 def _write_outcome(
-    clock: Clock, result: WriteResult, *, source: AttemptSource, unidentified: tuple[int, ...] = ()
+    clock: Clock,
+    result: WriteResult,
+    *,
+    source: AttemptSource,
+    unidentified: tuple[int, ...] = (),
+    kind: AttemptKind = "sync",
 ) -> AutoUpdate | None:
     match result.kind:
         case "up_to_date":
@@ -411,4 +591,7 @@ def _write_outcome(
         cells=result.attempted,
         payroll_after=result.payroll,
         attempt_id=result.attempt_id,
+        release_failed=result.release_failed,
+        kind=kind,
+        moved=result.moved,
     )

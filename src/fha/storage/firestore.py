@@ -12,11 +12,16 @@ emulator's fake bearer token.
   outgrow a URL (the emulator answers 404).
 - ``put`` is an update write without a mask, which replaces the whole
   document rather than merging.
+- ``get_versioned`` returns the document's ``updateTime`` as its version,
+  verbatim; ``put_if`` is ``put`` with a ``currentDocument`` precondition on
+  it (``exists: false`` for a document that wasn't there). Firestore refuses
+  a failed precondition, and that answer is ``RepositoryConflictError``.
 - ``replace_all`` lists the collection, then sends one atomic ``:commit``:
   updates for the given documents, and deletes for the others. A document
   created by another writer between the list and the commit survives (see
-  DECISIONS). The app's collections have one writer at a time: the refresh,
-  or an Admin import.
+  DECISIONS). The collections written this way have one writer at a time: the
+  refresh, or an Admin import. Documents with competing writers (the sheet's
+  bindings) use ``put_if`` instead.
 """
 
 from __future__ import annotations
@@ -34,7 +39,9 @@ from fha.sources.google_auth import GoogleAuthError, TokenProvider
 from fha.storage.repository import (
     MAX_BATCH,
     Document,
+    RepositoryConflictError,
     RepositoryError,
+    Version,
     check_batch,
     check_document,
     check_id,
@@ -44,6 +51,8 @@ PRODUCTION_URL = "https://firestore.googleapis.com"
 SCOPE = "https://www.googleapis.com/auth/datastore"
 PAGE_SIZE = 300
 MAX_REQUEST_BYTES = 10 * 1024 * 1024  # Firestore's limit on one request
+# Google's answers to a write whose ``currentDocument`` precondition failed.
+CONFLICTS = frozenset({"FAILED_PRECONDITION", "ALREADY_EXISTS"})  # the emulator's answers
 # A field mask matching nothing, to list IDs without bodies: stored documents
 # can't have "__" fields (RESERVED_FIELD), and Firestore refuses "__x__" masks.
 NO_FIELDS = "__none"
@@ -68,6 +77,20 @@ class FirestoreRepository:
     # ---------------------------------------------------------------- Repository
 
     async def get(self, collection: str, doc_id: str) -> Document | None:
+        found = await self._batch_get(collection, doc_id)
+        return None if found is None else decode_document(found)
+
+    async def get_versioned(self, collection: str, doc_id: str) -> tuple[Document | None, Version]:
+        found = await self._batch_get(collection, doc_id)
+        if found is None:
+            return None, None
+        version = found.get("updateTime") if isinstance(found, dict) else None
+        if not isinstance(version, str) or not version:
+            raise RepositoryError(f"Firestore get {collection}/{doc_id}: no updateTime")
+        return decode_document(found), version
+
+    async def _batch_get(self, collection: str, doc_id: str) -> Any:
+        """The ``found`` document as Firestore sent it, or None if it's missing."""
         what = f"{collection}/{doc_id}"
         body = {"documents": [self._doc_name(collection, doc_id)]}
         response = await self._request("get", what, f"{self._url}:batchGet", json_body=body)
@@ -78,7 +101,7 @@ class FirestoreRepository:
         if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict):
             raise RepositoryError(f"Firestore get {what}: not one batchGet result")
         if "found" in results[0]:
-            return decode_document(results[0]["found"])
+            return results[0]["found"]
         if "missing" in results[0]:
             return None
         raise RepositoryError(f"Firestore get {what}: neither found nor missing")
@@ -87,6 +110,15 @@ class FirestoreRepository:
         fields = encode_fields(check_document(doc))
         write = {"update": {"name": self._doc_name(collection, doc_id), "fields": fields}}
         await self._commit("put", f"{collection}/{doc_id}", [write])
+
+    async def put_if(self, collection: str, doc_id: str, doc: Document, version: Version) -> None:
+        fields = encode_fields(check_document(doc))
+        condition = {"exists": False} if version is None else {"updateTime": version}
+        write = {
+            "update": {"name": self._doc_name(collection, doc_id), "fields": fields},
+            "currentDocument": condition,
+        }
+        await self._commit("put", f"{collection}/{doc_id}", [write], conditional=True)
 
     async def delete(self, collection: str, doc_id: str) -> None:
         write = {"delete": self._doc_name(collection, doc_id)}  # no error if it's missing
@@ -139,13 +171,16 @@ class FirestoreRepository:
         name = f"{check_id(collection, 'collection')}/{check_id(doc_id)}"
         return f"{self._database}/documents/{name}"
 
-    async def _commit(self, action: str, what: str, writes: list[dict[str, Any]]) -> None:
+    async def _commit(
+        self, action: str, what: str, writes: list[dict[str, Any]], *, conditional: bool = False
+    ) -> None:
         """One atomic commit, after checking Firestore's request-size limit."""
         body = {"writes": writes}
         size = len(json.dumps(body, separators=(",", ":")).encode())
         if size > MAX_REQUEST_BYTES:
             raise RepositoryError(f"Firestore {action} {what}: {size}-byte request, over 10 MiB")
-        await self._request(action, what, f"{self._url}:commit", json_body=body)
+        url = f"{self._url}:commit"
+        await self._request(action, what, url, json_body=body, conditional=conditional)
 
     async def _request(
         self,
@@ -156,6 +191,7 @@ class FirestoreRepository:
         method: str = "POST",
         params: dict[str, str] | None = None,
         json_body: Any = None,
+        conditional: bool = False,
     ) -> httpx.Response:
         try:
             token = await self._token()
@@ -175,7 +211,10 @@ class FirestoreRepository:
             parts = [p for p in (status, message) if p]
             reason = f" ({': '.join(parts)})" if parts else ""
             code = f"HTTP {response.status_code}"
-            raise RepositoryError(
+            error = (
+                RepositoryConflictError if conditional and status in CONFLICTS else RepositoryError
+            )
+            raise error(
                 f"Firestore {action} {what}: {code}{reason}",
                 detail=f"{code} {status}" if status else code,
             )

@@ -1,6 +1,7 @@
 """The league sheet in the app: store, bind tabs, match rows in roster scope, report."""
 
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any
 
@@ -10,10 +11,10 @@ from fha.domain.matcher import NO_ALIASES, Aliases, Status
 from fha.services.league_sheet import (
     COLLECTION,
     LATEST,
+    TAB_BINDINGS,
     LeagueSheetServiceError,
     RosteredSalary,
     bind_tab,
-    confirm_row,
     decode_sheet,
     encode_sheet,
     load_league_sheet,
@@ -30,6 +31,7 @@ from fha.sources.league_sheet.source import FakeLeagueSheet
 from fha.sources.yahoo.models import Player, RosterEntry, Team
 from fha.storage.memory import InMemoryRepository
 from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import confirm, current_binding, put_rows, stored_rows
 
 T0 = 1_800_000_000.0
 
@@ -95,6 +97,17 @@ async def test_the_parsed_sheet_is_stored_and_read_back() -> None:
     assert got == parsed
     assert await load_league_sheet(repo) == (parsed, T0)
     assert decode_sheet(encode_sheet(parsed)) == parsed
+
+
+def test_salary_exact_is_not_stored_so_a_stored_row_has_none() -> None:
+    """TO-1: the codec is unchanged. Only a fresh parse has the unrounded salary."""
+    fresh = parse_sheet(s.grid(s.TeamTab("Kiwis", [s.Player("Ann Able", salary=1_000_000.25)])))
+    assert [r.salary_exact for r in fresh.tabs[0].rows] == [1_000_000.25]
+    doc = encode_sheet(fresh)
+    assert "salary_exact" not in json.dumps(doc)
+    back = decode_sheet(doc)
+    assert [(r.salary, r.salary_exact) for r in back.tabs[0].rows] == [(1_000_000, None)]
+    assert back == fresh
 
 
 async def test_no_contact_detail_is_ever_stored() -> None:
@@ -205,9 +218,7 @@ async def test_reports_persist_automatic_matches_once() -> None:
     repo = InMemoryRepository()
     await bind_tab(repo, "Pinecone", ONE.team_key)
     first = await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
-    stored = await repo.get(COLLECTION, "row_bindings")
-    assert stored is not None
-    assert set(stored["entries"]["Pinecone"]) == {
+    assert set((await stored_rows(repo))["Pinecone"]) == {
         "ada knight|F",
         "andersen|G",
         "cy wall|F",
@@ -221,28 +232,27 @@ async def test_reports_persist_automatic_matches_once() -> None:
 async def test_a_confirmed_row_keeps_its_player_and_rebinding_the_tab_forgets_rows() -> None:
     repo = InMemoryRepository()
     with pytest.raises(LeagueSheetServiceError, match="isn't bound"):
-        await confirm_row(repo, "Pinecone", "oetterger|G", "3")
+        await confirm(repo, "Pinecone", "oetterger|G", "3")
     await bind_tab(repo, "Pinecone", ONE.team_key)
-    await confirm_row(repo, "Pinecone", "oetterger|G", "3")
+    await confirm(repo, "Pinecone", "oetterger|G", "3")
     [report, _] = await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
     oet = next(m for m in report.rows if m.row.name == "Oetterger")
     assert (oet.player_id, oet.how) == ("3", "confirmed")
     assert report.missing_from_tab == ()
     await bind_tab(repo, "Pinecone", TWO.team_key)
-    stored = await repo.get(COLLECTION, "row_bindings")
-    assert stored is not None
-    assert "Pinecone" not in stored["entries"]
+    assert "Pinecone" not in await stored_rows(repo)
 
 
 async def test_a_bound_player_who_left_the_roster_is_matched_again() -> None:
     repo = InMemoryRepository()
     await bind_tab(repo, "Maple", TWO.team_key)
-    await confirm_row(repo, "Maple", "dee hill|F", "999")  # no longer on the roster
+    await confirm(repo, "Maple", "dee hill|F", "999")  # no longer on the roster
     [_, report] = await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
     assert report.rows[0].player_id == "11"
-    stored = await repo.get(COLLECTION, "row_bindings")
-    assert stored is not None
-    assert stored["entries"]["Maple"]["dee hill|F"] == {"player_id": "11", "how": "auto:exact"}
+    assert (await stored_rows(repo))["Maple"]["dee hill|F"] == {
+        "player_id": "11",
+        "how": "auto:exact",
+    }
 
 
 async def test_salaries_and_payrolls_for_the_app() -> None:
@@ -272,7 +282,7 @@ async def test_stored_sheet_document_shape() -> None:
 async def test_rebinding_a_tab_to_the_same_team_keeps_confirmed_rows() -> None:
     repo = InMemoryRepository()
     await bind_tab(repo, "Pinecone", ONE.team_key)
-    await confirm_row(repo, "Pinecone", "oetterger|G", "3")
+    await confirm(repo, "Pinecone", "oetterger|G", "3")
     await bind_tab(repo, "Pinecone", ONE.team_key)  # e.g. the Admin form saved again
     [report, _] = await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
     oet = next(m for m in report.rows if m.row.name == "Oetterger")
@@ -393,11 +403,199 @@ async def test_the_writer_fields_round_trip_and_default_in_an_old_document() -> 
 
 
 async def test_rows_the_app_wrote_are_bound_and_nothing_bound_writes_nothing() -> None:
-    from fha.services.league_sheet import ROW_BINDINGS, bind_written_rows
+    from fha.services.league_sheet import bind_written_rows
 
     repo = InMemoryRepository()
-    await bind_written_rows(repo, "Pinecone", {})
-    assert await repo.get(COLLECTION, ROW_BINDINGS) is None
-    await bind_written_rows(repo, "Pinecone", {"knight ada|F": "1"})
-    doc = await repo.get(COLLECTION, ROW_BINDINGS)
-    assert doc == {"entries": {"Pinecone": {"knight ada|F": {"player_id": "1", "how": "written"}}}}
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    binding = await current_binding(repo, "Pinecone")
+    before = await repo.get(COLLECTION, TAB_BINDINGS)
+    assert await bind_written_rows(repo, "Pinecone", {}, binding)
+    assert await repo.get(COLLECTION, TAB_BINDINGS) == before
+    assert await bind_written_rows(repo, "Pinecone", {"knight ada|F": "1"}, binding)
+    assert await stored_rows(repo) == {
+        "Pinecone": {"knight ada|F": {"player_id": "1", "how": "written"}}
+    }
+
+
+# ---------------------------------------------------------------- competing binding writers
+
+
+class Interleaved(InMemoryRepository):
+    """Runs ``between`` once: right after the page's first read of the bindings
+    (``at="read"``), or just before its conditional write of them (``at="write"``)."""
+
+    def __init__(self, at: str) -> None:
+        super().__init__()
+        self.at = at
+        self.between: Callable[[], Awaitable[None]] | None = None
+
+    async def _run(self) -> None:
+        if self.between is not None:
+            hook, self.between = self.between, None
+            await hook()
+
+    async def get(self, collection: str, doc_id: str) -> Any:
+        doc = await super().get(collection, doc_id)
+        if self.at == "read" and doc_id == TAB_BINDINGS:
+            await self._run()
+        return doc
+
+    async def put_if(self, collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        if self.at == "write" and doc_id == TAB_BINDINGS:
+            await self._run()
+        await super().put_if(collection, doc_id, doc, version)
+
+
+@pytest.mark.parametrize("at", ["read", "write"])
+async def test_a_confirm_while_a_page_matches_survives_the_page_saving_its_matches(
+    at: str,
+) -> None:
+    """TO-P4: the page reads the old bindings, the owner's confirm commits, then
+    the page saves its new (unrelated) automatic matches; the confirm stands."""
+    repo = Interleaved(at)
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    await bind_tab(repo, "Maple", TWO.team_key)
+
+    async def owner_confirms() -> None:
+        await confirm(repo, "Pinecone", "oetterger|G", "3")
+
+    repo.between = owner_confirms
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    assert repo.between is None  # the competing write did run in between
+    entries = await stored_rows(repo)
+    assert entries["Pinecone"]["oetterger|G"] == {"player_id": "3", "how": "confirmed"}
+    assert entries["Pinecone"]["ada knight|F"] == {"player_id": "1", "how": "auto:exact"}
+    assert entries["Maple"]["dee hill|F"] == {"player_id": "11", "how": "auto:exact"}
+
+
+@pytest.mark.parametrize("at", ["read", "write"])
+async def test_a_page_never_overwrites_an_entry_changed_since_its_read(at: str) -> None:
+    """The page's new match for a row stands only where the stored entry is still
+    what the page matched against: an entry the owner changed meanwhile stays."""
+    repo = Interleaved(at)
+    await bind_tab(repo, "Maple", TWO.team_key)
+    await confirm(repo, "Maple", "dee hill|F", "999")  # left the roster: re-matched
+
+    async def owner_confirms_again() -> None:
+        await confirm(repo, "Maple", "dee hill|F", "12")
+
+    repo.between = owner_confirms_again
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    entries = await stored_rows(repo)
+    assert entries["Maple"]["dee hill|F"] == {"player_id": "12", "how": "confirmed"}
+    # The page matched 12 at Eve's row too, but 12 is now bound at another key of the
+    # tab: an automatic save binds a player once per tab (plan tab-order §0.9, F3).
+    assert "eve moss|D" not in entries["Maple"]
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_a_page_never_resurrects_a_key_moved_since_its_read(stale: bool) -> None:
+    """The arranger moves player 11 from key K to K' while a page (matching the
+    older stored sheet, still at K) saves other matches: K stays absent. With a
+    stale binding at K, the page's new match for K is skipped too."""
+    repo = Interleaved("read")
+    await bind_tab(repo, "Maple", TWO.team_key)
+    if stale:
+        await confirm(repo, "Maple", "dee hill|F", "999")
+    else:
+        await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)  # K -> 11
+    await bind_tab(repo, "Pinecone", ONE.team_key)  # so the page has new matches to save
+
+    async def arranger_moves() -> None:
+        entries = await stored_rows(repo)
+        maple = dict(entries["Maple"])
+        maple["hill dee|F"] = {"player_id": "11", "how": "rebound"}
+        del maple["dee hill|F"]
+        await put_rows(repo, entries | {"Maple": maple})
+
+    repo.between = arranger_moves
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    entries = await stored_rows(repo)
+    assert "dee hill|F" not in entries["Maple"]
+    assert entries["Maple"]["hill dee|F"]["player_id"] == "11"
+    assert entries["Pinecone"]["ada knight|F"] == {"player_id": "1", "how": "auto:exact"}
+
+
+class ReadOrder(InMemoryRepository):
+    """Records each get, so a test can see the sheet read before the bindings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gets: list[str] = []
+
+    async def get(self, collection: str, doc_id: str) -> Any:
+        self.gets.append(doc_id)
+        return await super().get(collection, doc_id)
+
+
+async def test_a_page_on_an_old_stored_sheet_cant_restore_a_key_the_arranger_moved() -> None:
+    """The arranger moved player 11 from Dee Hill's key K to K'; a page still on the
+    stored sheet from before (row at K) reads the sheet first and the bindings last,
+    matches 11 at K, and saves nothing: 11 is bound at K' (plan tab-order §0.9, F3)."""
+    repo = ReadOrder()
+    await read_league_sheet(repo, FakeLeagueSheet(sheet()), Clock())  # the old sheet
+    await bind_tab(repo, "Maple", TWO.team_key)
+    await put_rows(repo, {"Maple": {"hill dee|F": {"player_id": "11", "how": "auto:exact"}}})
+    repo.gets.clear()
+    stored = await load_league_sheet(repo)
+    assert stored is not None
+    [_, report] = await tab_reports(repo, stored[0], [ONE, TWO], NO_ALIASES)
+    assert repo.gets[0] == LATEST  # the sheet first
+    assert TAB_BINDINGS in repo.gets[1:]  # the bindings last
+    assert report.rows[0].player_id == "11"  # still matched on every page
+    assert (await stored_rows(repo))["Maple"] == {
+        "hill dee|F": {"player_id": "11", "how": "auto:exact"},
+        "eve moss|D": {"player_id": "12", "how": "auto:normalized"},
+    }
+
+
+async def test_a_suppressed_save_deletes_the_entry_naming_another_player() -> None:
+    """K holds 999 (left the roster) and the page matches K's row to 11, already
+    bound at K': nothing is saved for 11, and K's entry goes in the same update,
+    so it can't later prove the row a drop of 999. A confirm still binds 11 at K."""
+    repo = InMemoryRepository()
+    await bind_tab(repo, "Maple", TWO.team_key)
+    held = {"player_id": "11", "how": "confirmed"}
+    await put_rows(
+        repo,
+        {"Maple": {"dee hill|F": {"player_id": "999", "how": "confirmed"}, "hill dee|F": held}},
+    )
+    await tab_reports(repo, sheet(), [ONE, TWO], NO_ALIASES)
+    maple = (await stored_rows(repo))["Maple"]
+    assert "dee hill|F" not in maple
+    assert maple["hill dee|F"] == held
+    await confirm(repo, "Maple", "dee hill|F", "11")  # explicit confirms are unaffected
+    assert (await stored_rows(repo))["Maple"]["dee hill|F"] == held
+
+
+async def test_binding_a_tab_meanwhile_is_kept_and_a_taken_team_is_refused_on_fresh_entries() -> (
+    None
+):
+    class Racing(InMemoryRepository):
+        between: Callable[[], Awaitable[None]] | None = None
+
+        async def put_if(self, collection: str, doc_id: str, doc: Any, version: Any) -> None:
+            if doc_id == TAB_BINDINGS and self.between is not None:
+                hook, self.between = self.between, None
+                await hook()
+            await super().put_if(collection, doc_id, doc, version)
+
+    repo = Racing()
+
+    async def other_binds() -> None:
+        await bind_tab(repo, "Maple", TWO.team_key)
+
+    repo.between = other_binds
+    await bind_tab(repo, "Pinecone", ONE.team_key)
+    assert await load_tab_bindings(repo) == {"Pinecone": ONE.team_key, "Maple": TWO.team_key}
+
+    await bind_tab(repo, "Pinecone", None)  # team ONE is free when Maple reads
+
+    async def other_takes_the_team() -> None:
+        await bind_tab(repo, "Other", ONE.team_key)
+
+    repo.between = other_takes_the_team
+    with pytest.raises(LeagueSheetServiceError, match="already bound to tab 'Other'"):
+        await bind_tab(repo, "Maple", ONE.team_key)
+    assert repo.between is None
+    assert await load_tab_bindings(repo) == {"Maple": TWO.team_key, "Other": ONE.team_key}

@@ -99,6 +99,21 @@ async def test_every_variant_parses_the_same_from_the_api_as_from_the_grid() -> 
     assert [t.status for t in parsed.tabs] == ["ok"] * 3
 
 
+async def test_the_salary_number_is_read_unrounded() -> None:
+    """TO-1: ``effectiveValue.numberValue`` reaches the parser's ``salary_exact`` as is."""
+    players = [
+        Player("Ann Able", salary=2_000_000),
+        Player("Ben Baker", salary=1_000_000.25),
+        Player("Cy Cole", salary="???"),
+        Player("Di Dunn", salary=None),
+        Player("Ed Ewing", salary=-500_000),
+    ]
+    source = grid(TeamTab("Kiwis", players))
+    sheet = SheetsApiLeagueSheet(http(Google(body=api_response(source))), SHEET_ID, token)
+    [tab] = (await sheet.fetch()).tabs
+    assert [r.salary_exact for r in tab.rows] == [2_000_000, 1_000_000.25, None, None, -500_000]
+
+
 def test_cells_offsets_and_value_kinds() -> None:
     body = {
         "sheets": [

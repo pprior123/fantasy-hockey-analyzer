@@ -57,6 +57,19 @@ def test_every_layout_variant_parses_the_same_from_xlsx_as_from_the_grid() -> No
     assert all(t.payroll == t.counted_total for t in from_file.tabs)
 
 
+def test_the_salary_number_is_read_unrounded() -> None:
+    """TO-1: the parser's ``salary_exact`` sees the cell's number, not a rounded one."""
+    players = [
+        Player("Ann Able", salary=2_000_000),
+        Player("Ben Baker", salary=1_000_000.25),
+        Player("Cy Cole", salary="???"),
+        Player("Di Dunn", salary=None),
+        Player("Ed Ewing", salary=-500_000),
+    ]
+    [tab] = parse_sheet(read_xlsx(to_xlsx(grid(TeamTab("Kiwis", players))))).tabs
+    assert [r.salary_exact for r in tab.rows] == [2_000_000, 1_000_000.25, None, None, -500_000]
+
+
 def test_a_path_works_like_bytes(tmp_path: Path) -> None:
     path = tmp_path / "sheet.xlsx"
     path.write_bytes(to_xlsx(grid(*VARIANTS)))

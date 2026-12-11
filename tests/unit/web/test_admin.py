@@ -14,7 +14,7 @@ from itsdangerous import URLSafeTimedSerializer
 from fha.domain.names import normalize_name
 from fha.services.aliases import load_aliases
 from fha.services.free_agents import row_key
-from fha.services.league_sheet import load_league_sheet, tab_reports
+from fha.services.league_sheet import bind_tab, load_league_sheet, tab_reports
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as SETTINGS_COLLECTION
 from fha.services.settings import RATING
@@ -372,6 +372,37 @@ def test_the_discrepancy_report_and_row_review() -> None:
     }
 
 
+def test_a_confirm_validated_before_a_rebind_to_the_same_team_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TO-F2a: the POST passes the binding of the report it validated; the tab is
+    unbound and rebound to the same team before the save, so nothing is saved."""
+    svc = make_services()
+    c = client(svc)
+    upload_sheet(c)
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    c.get("/admin")  # the page's automatic matches are saved
+    real = admin.confirm_row
+
+    async def rebound_first(repo: Any, *args: Any) -> None:
+        await bind_tab(repo, "Pinecone", None)
+        await bind_tab(repo, "Pinecone", TEAM1.team_key)
+        await real(repo, *args)
+
+    monkeypatch.setattr(admin, "confirm_row", rebound_first)
+    form = {
+        "tab": "Pinecone",
+        "key": "zed nobody|F",
+        "player_id": TEAM1.roster[-1].player.player_id,
+    }
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "error",
+        "text": "Pinecone: the tab's binding changed: check it again.",
+    }
+    rows = asyncio.run(svc.repo.get("league_sheet", "tab_bindings"))["rows"]
+    assert "Pinecone" not in rows  # the rebind dropped the rows; the confirm saved none
+
+
 @pytest.mark.parametrize(
     ("change", "text"),
     [
@@ -468,10 +499,10 @@ def test_rendering_admin_binds_nothing_and_changes_no_status() -> None:
     svc = make_services()
     c = review_client(svc)
     c.get("/admin")  # the page's own automatic matches (bind once) are stored here
-    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    before = asyncio.run(svc.repo.get("league_sheet", "tab_bindings"))
     statuses = writer_statuses(svc)
     first = c.get("/admin").text
-    after = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    after = asyncio.run(svc.repo.get("league_sheet", "tab_bindings"))
     assert after == before
     assert writer_statuses(svc) == statuses
     assert statuses["zed nobody|F"] in ("review", "unmatched")
@@ -545,11 +576,11 @@ def test_the_chooser_starts_with_an_empty_placeholder_and_an_empty_pick_binds_no
     assert html.count('<option value="" selected>Pick a player</option>') == len(
         re.findall(r'<select name="player_id"[^>]* required>', html)
     )
-    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    before = asyncio.run(svc.repo.get("league_sheet", "tab_bindings"))
     form = {"tab": "Pinecone", "key": "zed nobody|F", "player_id": ""}
     response = c.post("/admin/sheet/confirm", data=form, follow_redirects=False)
     assert response.status_code == 400  # an empty field is a missing one: the 400 page
-    assert asyncio.run(svc.repo.get("league_sheet", "row_bindings")) == before
+    assert asyncio.run(svc.repo.get("league_sheet", "tab_bindings")) == before
     assert "zed nobody|F" in confirm_forms(c.get("/admin").text)
 
 
@@ -580,7 +611,7 @@ def test_a_key_a_counted_row_shares_with_a_hidden_row_is_refused() -> None:
     )
     assert f"Can't match it here: {message}." in html
     assert "zed nobody|F" not in confirm_forms(html)
-    before = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    before = asyncio.run(svc.repo.get("league_sheet", "tab_bindings"))
     form = {
         "tab": "Pinecone",
         "key": "zed nobody|F",
@@ -590,9 +621,9 @@ def test_a_key_a_counted_row_shares_with_a_hidden_row_is_refused() -> None:
         "kind": "error",
         "text": f"Pinecone: {message}.",
     }
-    after = asyncio.run(svc.repo.get("league_sheet", "row_bindings"))
+    after = asyncio.run(svc.repo.get("league_sheet", "tab_bindings"))
     assert after == before
-    assert "zed nobody|F" not in after["entries"]["Pinecone"]
+    assert "zed nobody|F" not in after["rows"]["Pinecone"]
 
 
 def parse_sheet_rows(svc: Any) -> tuple[Any, ...]:

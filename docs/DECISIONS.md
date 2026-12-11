@@ -3097,3 +3097,196 @@ risks a silent wrong salary); changing the cascade or the review bar (status
 changes reach the sheet writer); AI ranking (rejected by the owner); a search
 box with a JS filter instead of a native select (a native select type-aheads
 on a phone and needs no script).
+
+## 2026-12-10 — Arranging the owner's tab: no formula depends on a player's row
+
+**What.** The tab-order feature (plan `docs/plans/tab-order.md`, PR #36)
+rewrites the four player cells of the owner's tab to tidy and order them, so a
+player's cells can change row. That is safe only if no formula in the league
+sheet depends on which row a player is in. The owner answered: "in my league
+sheet there is only total salary calculation that would point at a player's
+cells." That is the tab's PAYROLL sum over the whole player range, which
+arranging leaves unchanged: every destination row is inside it.
+
+**Why.** The plan made this answer the prerequisite for turning arranging on
+(`ARRANGE_ENABLED`, checked at every entry point). With it recorded, the last
+phase (TO-6) enables arranging once the implementation review approves.
+
+**Alternatives.** Moving whole rows with the Sheets API (keeps references to a
+player's row pointing at him, but moves cells the app must never touch; ruled
+out by the plan, §0.1); keeping arranging off (the owner asked for it).
+
+## 2026-12-10 — The sheet's bindings are written by compare-and-set
+
+**What.** The Repository gains a versioned read (`get_versioned`) and a
+conditional put (`put_if`), which raises `RepositoryConflictError` when the
+document changed, appeared or went away since that read. Firestore: the version
+is `batchGet`'s `updateTime`, echoed verbatim, and `put_if` is the commit
+write with a `currentDocument` precondition (`updateTime`, or `exists: false`).
+The emulator refuses a stale write with `FAILED_PRECONDITION` (changed or
+deleted) or `ALREADY_EXISTS` (created); only those two, and only on a
+conditional write, map to the conflict. In memory: a per-document counter
+that a delete keeps. Local JSON: a hash of the document's content, so the
+file's format is unchanged and two processes on one file see each other's
+writes. A rewrite with the same content then keeps its version, which is
+harmless: the change applies to exactly the content it read. `put` is unchanged
+for every other document.
+
+`services.documents.update_document` reads with the version, applies the
+caller's change to what it read, and writes on that version; on a conflict it
+re-reads and re-applies, up to 4 tries, then raises with nothing written. A
+change that returns nothing, or the same document, writes nothing. Every writer
+of the `row_bindings` and `tab_bindings` documents uses it, changing only its
+own keys: `bind_tab` (both documents, the one-tab-per-team check on fresh
+entries), `confirm_row`, `bind_written_rows`, and `tab_reports`.
+
+`tab_reports` still matches against the bindings it read (the snapshot). It
+saves a new match for a row only where the stored entry is still the
+snapshot's (absent equals absent). An entry another writer changed meanwhile
+stands, and the next report re-matches that row. A binding to a player who
+left the roster is still replaced, since it is unchanged since the snapshot.
+
+**Why.** `put` replaces the whole document. `tab_reports` wrote back the whole
+row-bindings document from a snapshot taken before matching, so an Admin
+confirm (today) or an arrange's rebinds (TO-3b) that landed in between were
+erased (quality-mgr TO-P4 F1). Two binding writers may race, so the write has
+to be conditional in storage; a check in one writer alone can't stop the others.
+
+**Alternatives.**
+- Re-matching on the fresh entries inside the update. Rejected by team-lead:
+  the page matches the stored sheet, which can be older than an arrange, and it
+  would re-bind a key the arranger just moved away from (resurrection).
+- Only adding where the current entry is unbound or holds the same player. This
+  breaks the rule that a binding to a player who left the roster is re-matched.
+- A Firestore transaction (`batchGet` with `newTransaction`, then `commit`):
+  the same two calls, but it holds a lock on the document while the change is
+  applied and needs a rollback on every failure path; the precondition is
+  stateless, and the local backends can copy it.
+- Field-level merge writes (`updateMask` per key): a mask merges one key
+  without erasing the others, but it can't make that key's write depend on its
+  old value, and the local backends would need the same merge.
+- A lock document, which a crashed serverless instance can leave held.
+
+## 2026-12-10 — One bindings document (tab order TO-F2a)
+
+**What.** The row bindings move into the `tab_bindings` document, beside the tab
+bindings: `{entries, binding_rev, tab_rev: {tab: rev}, rows: {tab: {key:
+entry}}, arrange_consent}`. `bind_tab` bumps `binding_rev`, sets the tab's
+`tab_rev` to it and drops the tab's rows in the same compare-and-set. Every row
+writer (`tab_reports`' saves, `confirm_row`, `bind_written_rows`,
+`move_row_bindings`) carries the `(team, tab_rev)` it was validated under and
+writes nothing if the tab is no longer bound to it. Consent's identity uses the
+tab's `tab_rev`, so rebinding another tab leaves it standing. Migration: while
+the document has no `rows`, readers use the old `row_bindings` document and
+`tab_rev` reads 0; the first write copies the old entries in. The old document
+is never written or deleted again. This supersedes the two-document layout in
+the entry above; the compare-and-set itself is unchanged.
+
+**Why.** Two documents meant `bind_tab`'s second write could erase a confirm
+made after the rebind, and a write validated before a rebind (an Admin POST, a
+sync that landed or lost its answer) could bind rows on an unbound or rebound
+tab (quality-mgr TO-R1 F5, TO-S2 point 4). One document makes the binding and
+its rows change together.
+
+**Alternatives.** A per-row `_rev` in the old document (plan v3.3): it left a
+cleanup lag between the two documents. A tombstone per unbound tab: the same
+lag, and more state. Details: `docs/plans/tab-order.md` §0.9.
+
+## 2026-12-10 — Arrange bindings: one snapshot, every final key, once per tab (tab order TO-F2b)
+
+**What.** `prepare_arrange` reads the bindings document once and matches
+against that snapshot without saving anything; the sync verdict, the planner
+and the rebinds' expectations all use it. Persisting the rebinds always runs,
+even with no rebinds, and its one compare-and-set also checks every matched
+player's final row key: it must still hold the snapshot's entry (absent
+counts), the entry its rebind stores, or the planned player `confirmed`;
+anything else is "ordering unverified" and nothing is written. Consent is saved
+in that same update, for "Keep in order" (zero edits) and for "Tidy and keep in
+order" alike, so it lands only on a full success; `consent_unsaved` is gone.
+`tab_reports`' automatic saves bind a player at one key per tab: no key is
+saved for a player the current rows bind at another key of that tab, and when
+such a save is suppressed and the row's key holds another player, that entry is
+deleted in the same update.
+
+**Why.** Planning and the rebinds read the bindings twice, and the read-back
+couldn't see a confirm at a final key that needed no rebind (quality-mgr TO-R1
+F2). Consent saved in a second update let a confirm land between the check and
+the save (TO-S2 point 2). A page on an old stored sheet could restore a key the
+arranger moved (TO-R1 F3), and a suppressed save that left a departed player's
+entry could later prove a false drop (TO-S2 point 3).
+
+**Alternatives.** Re-reading the bindings at the persist step: it can't tell
+which entries the plan was made from. A separate consent update after a full
+success (TO-4a): the race above. Details: `docs/plans/tab-order.md` §0.9.
+
+## 2026-12-10 — Tab order: arranging my tab (PR #36)
+
+**What.** The owner's tab can be tidied and ordered C, LW, RW, D, G (SPEC §4a
+"Arranging my tab"; plan `docs/plans/tab-order.md`). Arranging is its own plan
+kind (`plan_arrange`, `ArrangePlan`), run only on a tab already in sync: roster
+sync's plan, digest and refusals are unchanged. It rewrites the four player
+cells as values; no row is inserted, deleted or moved, and column A and every
+other cell are untouched, so PAYROLL is unchanged. It is safe because no
+formula depends on which row a player is in (the entry "Arranging the owner's
+tab: no formula depends on a player's row" above), and `ARRANGE_ENABLED` is
+now True.
+
+- **Manual:** Admin → Tidy my tab, a fresh sheet read and Yahoo roster, a
+  signed preview (10 minutes), then the confirm through sync's attempt record,
+  protections, single batch and read-back, with exact salaries; row bindings
+  move with their rows by one compare-and-set (entries "One bindings document"
+  and "Arrange bindings: one snapshot, every final key, once per tab" above).
+- **Consent, "Keep my tab in order":** saved only by a fully successful Tidy
+  confirm, or by "Keep in order" on an arranged tab; bound to the spreadsheet
+  (its hash), the tab's title and Google tab ID, the team and the tab's
+  binding revision, and "on hold" while any of them differs (it holds again if
+  they return; an unbind and rebind, even to the same team, changes the
+  binding revision and needs a new confirm). Turning it off always works and
+  stops automatic arranging; automatic updates go on under Auto-update my tab.
+  It bumps a consent revision (a Tidy confirm previewed before it never turns
+  consent back on: if its write goes ahead, consent stays off,
+  `consent_withdrawn`) and, only when consent was stored, the write
+  generation; that bump can fail, leaving only the consent checks.
+- **Automatic:** with consent, a check that sync has nothing to write for
+  reads the sheet fresh and arranges in the same check; sync goes first and a
+  check sends at most one batch. Cost: two Google reads per check that reaches
+  arrange planning (the check's fresh read, then the arrange's own read with
+  the generation read just before it), normally three when it writes; a check
+  whose first fresh plan has sync refusals ends on that read. Trade-off: after
+  a roster change the order returns only at the next check with no sync work.
+- **The write generation** (`write_generation`): every journaled write, sync
+  or arrange, manual or automatic, reads it before its sheet read, claims it
+  with its attempt and releases it after sending. Sync gains three refusals:
+  `write_in_progress` ("another write is in progress"), `write_interrupted`
+  ("an earlier write was interrupted: try again") and `generation_changed`
+  ("the tab changed since it was read"); a manual sync also refuses while an
+  ordering write is unresolved (`arrange_unconfirmed`).
+- **Accepted:** a withdrawal committing after the automatic arrange's final
+  consent read can't stop that one batch, which may reach Google after "off"
+  succeeded (by event order; the batch is a reversible permutation, and
+  closing the window would make withdrawal wait on or be refused by a write in
+  flight). A withdrawal with consent stored also makes a sync or Tidy that
+  read the generation before the bump and checks its claim after it refuse
+  with `generation_changed` (if the bump succeeds; a bump after a write's last
+  claim check leaves only its later checks, such as the automatic arrange's
+  consent check), and an automatic arrange it stops logs `generation_changed`
+  rather than `consent_off` when the bump is seen first.
+
+**Why.** The owner asked for the order and a one-time clean-up of old rows
+(2026-12-10). Ordering inside every sync write (plan v1, v2) met drops, adds,
+unmatched rows and IR moves in one plan and failed two reviews; a separate
+kind on an in-sync tab keeps sync as it was. The signed first preview means
+the owner sees the permutation before consenting to automatic ones.
+
+**Alternatives.**
+- Ordering inside every roster-sync write (v1, v2): rejected, above.
+- Whole-row moves (`moveDimension`) or `sortRange`: they move cells the app
+  may not read and rewrite references, and `sortRange` can't express this
+  order.
+- Pinning rows with formulas, `???` or fractional salaries: refusing with the
+  row named is simpler and costs only the ordering.
+- Leaving an unmatched row as is: a kept typo row beside an add would list one
+  player twice and count his salary twice; it goes to match review first.
+- A switch without a signed preview: the first permutation must be seen.
+
+Details and the review history: `docs/plans/tab-order.md` §0, §1, §4 and §5.

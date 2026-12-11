@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from fha.domain.names import normalize_name
 from fha.services.free_agents import row_key
-from fha.services.league_sheet import confirm_row
+from fha.services.league_sheet import COLLECTION
 from fha.services.refresh import CACHE, Cached, RefreshService, save_cached
 from fha.services.sheet_auto import (
     AUTO_LOG,
@@ -26,13 +26,14 @@ from fha.services.sheet_auto import (
     mark_checked,
     set_enabled,
 )
-from fha.services.sheet_update import WRITE_ATTEMPTS, WriteJournal
+from fha.services.sheet_update import GENERATION, WRITE_ATTEMPTS, WriteJournal
 from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter, UncertainWriteError
 from fha.sources.yahoo.fake import FakeYahooSource
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from fha.web.context import Services
+from tests.unit.services.repos import confirm
 from tests.unit.services.test_refresh import FailingSource
 from tests.unit.web.helpers import T0, FakeClock, logged_in, make_app
 from tests.unit.web.test_screens import MINE, SNAP
@@ -63,7 +64,7 @@ def trigger(html: str) -> float | None:
 
 def with_identified_drop() -> tuple[Services, LiveSheet]:
     svc, sheet = writable(mine_tab())
-    asyncio.run(confirm_row(svc.repo, "Mine", row_key("Zed Nobody", "C"), "departed"))
+    asyncio.run(confirm(svc.repo, "Mine", row_key("Zed Nobody", "C"), "departed"))
     return svc, sheet
 
 
@@ -268,6 +269,30 @@ def test_written_and_silent_fragments_use_the_actual_saved_snapshot() -> None:
     assert "<html" not in response.text
     assert c.post(AUTO, data={"fetched_at": fetched_at}, headers=ORIGIN).text == ""
     assert trigger(c.get("/players").text) is None
+
+
+def test_a_written_update_whose_claim_wasnt_released_says_so_in_the_banner_and_log(
+    monkeypatch: Any,
+) -> None:
+    svc, sheet = with_identified_drop()
+    real = svc.repo.put_if
+
+    async def release_lost(collection: str, doc_id: str, doc: Any, version: Any) -> None:
+        if (collection, doc_id) == (COLLECTION, GENERATION) and "owner" not in doc:
+            raise RepositoryError("release lost")
+        await real(collection, doc_id, doc, version)
+
+    monkeypatch.setattr(svc.repo, "put_if", release_lost)
+    c = browser(svc)
+    response = c.post(AUTO, data={"fetched_at": trigger(c.get("/players").text)}, headers=ORIGIN)
+    assert sheet.writes == 1
+    text = unescape(response.text)
+    assert "Your tab was updated" in text
+    assert "The app couldn't finish recording this write: other writes wait up to 10 minutes." in (
+        text
+    )
+    admin = unescape(c.get("/admin").text)
+    assert "other writes waited up to 10 minutes (not released)" in admin
 
 
 @pytest.mark.parametrize("case", ["skipped", "failed", "unknown", "storage"])

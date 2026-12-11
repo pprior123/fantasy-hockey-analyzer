@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -109,6 +109,9 @@ class Services:
     # Writes the owner's tab (SPEC §4a "Writing"); None: writing is off.
     sheet_writer: LeagueSheetWriter | None = None
     schedule_source: ScheduleSource | None = None
+    # The live sheet's ID (``LEAGUE_SHEET_ID``), for the Tidy services, which store only
+    # its hash; None: no live sheet, so no Tidy. Never rendered or logged (repr=False).
+    spreadsheet_id: str | None = field(default=None, repr=False)
 
 
 ServicesFactory = Callable[[httpx.AsyncClient], Services]
@@ -222,6 +225,7 @@ def production_services(
         league_sheet_from_env(environ, http),
         sheet_writer=sheet_writer_from_env(environ, http),
         schedule_source=NhlScheduleSource(http),
+        spreadsheet_id=environ.get("LEAGUE_SHEET_ID") or None,
     )
 
 

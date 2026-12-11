@@ -9,9 +9,10 @@ import httpx
 import pytest
 import respx
 
+from fha.domain.matcher import NO_ALIASES
 from fha.services import sheet_auto
 from fha.services.free_agents import row_key, set_aav_override
-from fha.services.league_sheet import COLLECTION, ROW_BINDINGS, bind_tab, read_league_sheet
+from fha.services.league_sheet import bind_tab, read_league_sheet, tab_reports
 from fha.services.refresh import CACHE, Cached, RefreshService, save_cached
 from fha.services.sheet_auto import (
     AUTO_LOG,
@@ -35,6 +36,7 @@ from fha.sources.yahoo.source import HttpYahooSource
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
+from tests.unit.services.repos import put_rows, stored_rows
 from tests.unit.services.test_league_sheet_service import ONE, TAB_ONE, TAB_TWO, TWO, yplayer
 from tests.unit.services.test_refresh import T0, FakeClock
 from tests.unit.services.test_sheet_update_service import BEFORE, LOST, Reads, live, snapshot
@@ -113,15 +115,12 @@ async def setup(
         await set_aav_override(repo, "3", 8_000_000)
     if bindings is None:
         bindings = {row_key("Zed Nobody", "C"): "99"}
-    await repo.put(
-        COLLECTION,
-        ROW_BINDINGS,
+    await put_rows(
+        repo,
         {
-            "entries": {
-                "Pinecone": {
-                    key: {"player_id": player_id, "how": "confirmed"}
-                    for key, player_id in bindings.items()
-                }
+            "Pinecone": {
+                key: {"player_id": player_id, "how": "confirmed"}
+                for key, player_id in bindings.items()
             }
         },
     )
@@ -236,9 +235,8 @@ async def test_every_teams_rows_are_matched_against_the_fresh_rosters() -> None:
     newcomer = RosterEntry(yplayer("13", "Gus Lake", "NYR"), "C")
     app.yahoo_now(ONE, replace(TWO, roster=(*TWO.roster, newcomer)))
     assert await app.run(Sheet(), FakeLeagueSheetWriter()) is None
-    bindings = await app.repo.get(COLLECTION, ROW_BINDINGS)
-    assert bindings is not None
-    assert bindings["entries"]["Maple"][row_key("Gus Lake", "C")]["player_id"] == "13"
+    bindings = await stored_rows(app.repo)
+    assert bindings["Maple"][row_key("Gus Lake", "C")]["player_id"] == "13"
 
 
 async def test_my_team_missing_from_the_fresh_rosters_skips() -> None:
@@ -550,7 +548,7 @@ async def test_a_binding_removed_during_the_final_read_blocks_the_drop() -> None
     class UnbindOnFinalRead(Sheet):
         async def fetch(self) -> ParsedSheet:
             if self.calls == 1:
-                await app.repo.delete(COLLECTION, ROW_BINDINGS)
+                await put_rows(app.repo, {})
             return await super().fetch()
 
     writer = FakeLeagueSheetWriter()
@@ -560,6 +558,26 @@ async def test_a_binding_removed_during_the_final_read_blocks_the_drop() -> None
     assert "row 10" in result.reason
     assert "Zed Nobody" not in result.reason
     assert "Zed Nobody" not in repr(await app.repo.all(AUTO_LOG))
+    assert writer.writes == []
+
+
+async def test_a_row_whose_suppressed_save_deleted_its_entry_is_an_unidentified_drop() -> None:
+    """Ada's row key holds 99 (left the roster) and Ada is bound at another key: the
+    page's save for her row is suppressed and 99's entry deleted (plan tab-order
+    §0.9, F3). When Ada then leaves the roster, her row proves nothing: refused."""
+    knight = row_key("Ada Knight", "C")
+    app = await setup(bindings={row_key("Zed Nobody", "C"): "98", knight: "99", "elsewhere|F": "1"})
+    await tab_reports(app.repo, OLD, [ONE, TWO], NO_ALIASES)
+    assert knight not in (await stored_rows(app.repo))["Pinecone"]
+    app.yahoo_now(replace(ONE, roster=ONE.roster[1:]), TWO)
+    writer = FakeLeagueSheetWriter()
+    result = await app.run(Sheet(OLD, OLD), writer)
+    assert result is not None
+    assert result.code == "unidentified_drop"
+    row = next(
+        r.row for t in OLD.tabs if t.name == "Pinecone" for r in t.rows if r.name == "Ada Knight"
+    )
+    assert f"row {row} isn't matched" in result.reason
     assert writer.writes == []
 
 

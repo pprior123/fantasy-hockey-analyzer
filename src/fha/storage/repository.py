@@ -4,7 +4,15 @@ Everything the app persists (the stats cache and its timestamp, salaries,
 name bindings, aliases, the Yahoo token, config) is a JSON document in a
 named collection. The typed records live on top of this, so each backend
 (in-memory for tests, a local JSON file for dev, Firestore in production)
-implements only these five operations, and all of them must behave alike.
+implements only these seven operations, and all of them must behave alike.
+Two of them make a compare-and-set: ``get_versioned`` reads a document with
+an opaque version, and ``put_if`` writes it only if that version still holds
+(``RepositoryConflictError`` otherwise). Documents with more than one writer (the
+league sheet's bindings) are written that way (``services.documents``);
+``put`` stays a plain replace for the rest. Firestore enforces ``put_if``'s
+condition on the server. The local JSON file's check and write are atomic only
+within one serialized writer for the whole file: it is the dev store, refused on
+Vercel, and must not be shared by concurrent processes (plan tab-order §0.9, F6).
 ``check_document`` and ``check_id`` hold the rules they share, including
 Firestore's limits, so the in-memory and file backends refuse what
 Firestore would.
@@ -19,6 +27,9 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 Document = dict[str, Any]  # JSON: None, bool, int, float, str, list, dict with str keys
+# A document's version from ``get_versioned``: opaque, compared only for equality.
+# None: there is no document.
+Version = str | None
 
 # Firestore allows 1 MiB per document, measured its way (``firestore_size``);
 # this keeps headroom for the document's name (up to ~1.6 KB) and overhead.
@@ -51,6 +62,10 @@ class RepositoryError(Exception):
         return f"{name}: {self.detail}" if self.detail else name
 
 
+class RepositoryConflictError(RepositoryError):
+    """``put_if`` refused: the document changed, appeared or went away since its read."""
+
+
 class Repository(Protocol):
     async def get(self, collection: str, doc_id: str) -> Document | None:
         """The document, or None if there is none."""
@@ -58,6 +73,15 @@ class Repository(Protocol):
 
     async def put(self, collection: str, doc_id: str, doc: Document) -> None:
         """Create or replace the document."""
+        ...
+
+    async def get_versioned(self, collection: str, doc_id: str) -> tuple[Document | None, Version]:
+        """The document (or None) and its version (None when there is no document)."""
+        ...
+
+    async def put_if(self, collection: str, doc_id: str, doc: Document, version: Version) -> None:
+        """Create or replace the document if its version is still ``version``
+        (None: if there is still no document); else ``RepositoryConflictError``."""
         ...
 
     async def delete(self, collection: str, doc_id: str) -> None:

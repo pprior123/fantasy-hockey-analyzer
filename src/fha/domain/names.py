@@ -253,3 +253,12 @@ def position_group(raw: str | None) -> PositionGroup | None:
     if len(groups) != 1 or None in groups:
         return None
     return groups.pop()
+
+
+def row_key(name: str, position: str | None) -> str:
+    """A salary row's identity: normalized name + position group, ``?`` if none.
+
+    Free-agent bindings and the league sheet's row bindings are stored under it.
+    """
+    group = position_group(position)
+    return f"{normalize_name(name)}|{group.value if group else '?'}"

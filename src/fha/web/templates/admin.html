@@ -52,6 +52,15 @@
     {% endif %}
     {# Here, not in the discrepancy report: a tab that matches has its details closed. #}
     {% if sheet and my_team_key %}<a class="btn secondary" href="/admin/sheet/update">Update my tab →</a>{% endif %}
+    {% if tidy_link %}<a class="btn secondary" href="/admin/sheet/tidy">Tidy my tab →</a>{% endif %}
+    {% if consent_stored %}
+    <form method="post" action="/admin/sheet/tidy/consent" class="toolbar">
+      <span>Keep my tab in order: {% if consent_on %}<strong class="good">on</strong>{% else %}<strong>on hold</strong> <span class="muted">(the sheet, the tab or its binding changed since; Tidy my tab turns it on again)</span>{% endif %}</span>
+      <button class="btn secondary" type="submit">Turn off</button>
+    </form>
+    {% elif tidy_link %}
+    <span class="muted">Keep my tab in order: off. Tidy my tab turns it on.</span>
+    {% endif %}
     {% if auto_writing %}
     <form method="post" action="/admin/sheet/auto" class="toolbar">
       <label><input type="checkbox" name="enabled" value="1"{% if auto_enabled %} checked{% endif %}> Auto-update my tab</label>
@@ -70,11 +79,13 @@
   {% elif auto_log %}
   <ul>
     {% for entry in auto_log %}
-    <li><strong>{{ entry.outcome|capitalize }}</strong> <span class="muted">{{ (auto_now - entry.at)|ago }}{% if entry.source == 'manual' %} · manual write{% endif %}</span>
+    <li><strong>{{ entry.outcome|capitalize }}</strong> <span class="muted">{{ (auto_now - entry.at)|ago }}{% if entry.source == 'manual' %} · manual write{% endif %}{% if entry.kind == 'arrange' %} · ordering write{% endif %}</span>
       {% if entry.reason %} · {{ entry.reason }}{% endif %}
+      {% if entry.kind == 'arrange' and entry.outcome == 'written' and entry.code is none %} · {% if entry.moved %}{{ entry.moved }} {{ 'row' if entry.moved == 1 else 'rows' }} moved{% else %}Tidied your tab{% endif %}{% endif %}
       {% if entry.changes %} · {{ entry.changes|join(", ") }}{% endif %}
       {% if entry.cells %} ({{ entry.cells }} {{ 'cell' if entry.cells == 1 else 'cells' }}){% endif %}
       {% if entry.payroll_after is not none %} · PAYROLL {{ money(entry.payroll_after) }}{% endif %}
+      {% if entry.release_failed %} · other writes waited up to 10 minutes (not released){% endif %}
     </li>
     {% endfor %}
   </ul>

@@ -158,6 +158,8 @@ def test_production_services_wire_firestore_and_the_live_sheet() -> None:
     assert isinstance(services.repo, FirestoreRepository)
     assert isinstance(services.sheet, SheetsApiLeagueSheet)
     assert "sheet-id" not in repr(services.sheet)
+    assert services.spreadsheet_id == "sheet-id"  # Tidy's and the automatic arrange's consent
+    assert "sheet-id" not in repr(services)
 
 
 @pytest.mark.parametrize(

@@ -13,6 +13,7 @@ from fha.domain.names import (
     name_matches,
     normalize_name,
     position_group,
+    row_key,
     surname,
     team_spellings,
 )
@@ -428,3 +429,31 @@ def test_only_codes_combine_with_the_nickname() -> None:
     assert canonical_team("CLS Blue Jackets") == "CBJ"  # a 3-letter alternate code
     assert canonical_team("Habs Canadiens") is None  # a short form, not a code
     assert canonical_team("Tampa Lightning") is None
+
+
+# ---------------------------------------------------------------- row_key
+
+
+@pytest.mark.parametrize(
+    ("name", "position", "key"),
+    [
+        ("smith, bob", "LW", "bob smith|F"),
+        ("Bob Smith", "C,LW", "bob smith|F"),
+        ("Bob Smith", "D", "bob smith|D"),
+        ("Bob Smith", "G", "bob smith|G"),
+        ("Bob Smith", "", "bob smith|?"),
+        ("Bob Smith", None, "bob smith|?"),
+        ("Bob Smith", "C/D", "bob smith|?"),  # mixed groups: no group
+    ],
+)
+def test_row_key_is_the_normalized_name_and_the_position_group(
+    name: str, position: str | None, key: str
+) -> None:
+    assert row_key(name, position) == key
+
+
+def test_the_free_agent_service_keys_rows_with_the_domain_row_key() -> None:
+    """TO-1 moved the key into the domain; stored free-agent and sheet keys don't change."""
+    from fha.services import free_agents
+
+    assert free_agents.row_key is row_key

@@ -1,6 +1,18 @@
 <div class="page">
-  <p class="admin-flash {{ 'good' if result.outcome == 'written' else 'error' }}" role="status">
-    {% if result.outcome == 'written' %}
+  <p class="admin-flash {{ 'good' if result.outcome == 'written' and (result.kind != 'arrange' or result.code is none) else 'error' }}" role="status">
+    {% if result.kind == 'arrange' and result.outcome == 'written' and result.code is none %}
+    {% if result.moved %}Ordered your tab: {{ result.moved }} {{ 'row' if result.moved == 1 else 'rows' }} moved{% else %}Tidied your tab{% endif %} ({{ result.cells }} {{ 'cell' if result.cells == 1 else 'cells' }}).
+    <a href="/admin#automatic-updates">Log</a>
+    {% elif result.kind == 'arrange' and result.outcome == 'written' %}
+    Your tab: {{ result.reason }}.
+    <a href="/admin/sheet/tidy">Tidy my tab</a>
+    {% elif result.kind == 'arrange' and result.outcome == 'unknown' %}
+    The automatic ordering of your tab may not have gone through: {{ result.reason }}.
+    Check it on <a href="/admin/sheet/tidy">Tidy my tab</a>.
+    {% elif result.kind == 'arrange' %}
+    Your tab wasn't ordered automatically: {{ result.reason }}.
+    <a href="/admin/sheet/tidy">Tidy my tab</a>
+    {% elif result.outcome == 'written' %}
     Your tab was updated: {{ result.changes|join(", ") }} ({{ result.cells }} {{ 'cell' if result.cells == 1 else 'cells' }}).
     {% if result.payroll_after is not none %}PAYROLL is now ${{ "{:,}".format(result.payroll_after) }}.{% endif %}
     <a href="/admin#automatic-updates">Log</a>
@@ -11,5 +23,6 @@
     Your tab wasn't updated automatically: {{ result.reason }}.
     <a href="/admin/sheet/update">Update my tab</a>
     {% endif %}
+    {% if result.release_failed %}The app couldn't finish recording this write: other writes wait up to 10 minutes.{% endif %}
   </p>
 </div>

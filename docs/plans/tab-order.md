@@ -876,6 +876,10 @@ which reads again). All accepted; team-lead gives the exact text in TO-F9.
   confirms' `earlier_unknown` rule, the sort key as `_order` has it (the written Yahoo position, salary descending,
   the written name, the row), and the two-read cost's condition. §0.1 states the flag as True.
   `test_arranging_on.py`'s writer-off test also posts a signed Keep token: 404, no consent.
+- **TO-F9 (TO-R8's findings 1 to 3):** TO-R8's wording, team-lead's text: the generation refusal hangs on the claim
+  checks (a write past its last one goes ahead), an older Tidy confirm never turns consent back on, an unresolved
+  write blocks the Tidy batch and the Keep save (an arranged tab still reads "Nothing to write"), and the one-read
+  end is a refusal in the first fresh plan. SPEC §4a and DECISIONS only.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

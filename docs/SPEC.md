@@ -356,35 +356,39 @@ The page reads the sheet and the Yahoo roster afresh and shows the moves, the
 tidies, the pinned lines and the cells, under a signed preview valid for 10
 minutes. Its confirm re-reads both, re-plans, and writes only the same plan,
 through the same attempt record, write generation, protections, single batch
-and read-back as an update. Unlike an update's confirm, both of the Tidy
-page's confirms refuse while any earlier write, an update's included, is
-unresolved ("an earlier write's outcome isn't known yet"). The read-back
-checks that every edited cell holds its new value, each written salary
-exactly, PAYROLL unchanged, and that re-planning finds nothing to do. Row bindings whose key
-changes (a tidied name or position) move with their rows, all or none, by one
-compare-and-set, only after the read-back passes; if another binding changed
-during the write, nothing is overwritten and the result says the cells were
-written but the ordering isn't verified ("Open Tidy my tab again").
+and read-back as an update. Unlike an update's confirm, the Tidy page sends no
+batch, and "Keep in order" saves no consent, while any earlier write, an
+update's included, is unresolved ("an earlier write's outcome isn't known
+yet"); "Tidy and keep in order" on a tab it finds already arranged sends
+nothing and says so ("Nothing to write: ... is already in order"). The
+read-back checks that every edited cell holds its new value, each written
+salary exactly, PAYROLL unchanged, and that re-planning finds nothing to do.
+Row bindings whose key changes (a tidied name or position) move with their
+rows, all or none, by one compare-and-set, only after the read-back passes; if
+another binding changed during the write, nothing is overwritten and the
+result says the cells were written but the ordering isn't verified ("Open Tidy
+my tab again").
 
-**Keep my tab in order** is the owner's consent to arrange automatically. It is
-turned on only by a confirm on the Tidy page that fully succeeds ("Tidy and keep
-in order"), or, on a tab already arranged, by "Keep in order", which writes
-nothing to Google. It holds only for the spreadsheet, the tab (its title and
-Google tab ID), the Yahoo team and the tab's binding revision as they were
-when given. While any of them differs it doesn't hold, and Admin shows it "on
-hold"; if they all return, it holds again with no new confirm. The binding
-revision changes whenever the tab is unbound and bound again, even to the
-same team, so that ends the consent for good: it takes a new Tidy confirm.
-Admin's switch turns it off; that always works, arranging off included.
-Turning it off stops automatic arranging; automatic updates go on under
-Auto-update my tab. Only when consent was stored does turning it off also
-bump the write generation, so a write that read the generation before the
-bump refuses ("the tab changed since it was read"); if the bump fails,
-consent is still off and only the consent checks apply. So a Tidy confirm
-whose read began before the bump landed is refused that way; one whose
-preview was shown before a withdrawal but whose read came after it writes,
-and leaves consent off ("Keep my tab in order was turned off meanwhile, so it
-stays off"); "Keep in order" then saves nothing.
+**Keep my tab in order** is the owner's consent to arrange automatically. It
+is turned on only by a confirm on the Tidy page that fully succeeds ("Tidy and
+keep in order"), or, on a tab already arranged, by "Keep in order", which
+writes nothing to Google. It holds only for the spreadsheet, the tab (its
+title and Google tab ID), the Yahoo team and the tab's binding revision as
+they were when given. While any of them differs it doesn't hold, and Admin
+shows it "on hold"; if they all return, it holds again with no new confirm.
+The binding revision changes whenever the tab is unbound and bound again, even
+to the same team, so that ends the consent for good: it takes a new Tidy
+confirm. Admin's switch turns it off; that always works, arranging off
+included. Turning it off stops automatic arranging; automatic updates go on
+under Auto-update my tab. Only when consent was stored does turning it off
+also bump the write generation: a write (an update or a Tidy, manual or
+automatic) that read the generation before the bump and checks its claim after
+it refuses ("the tab changed since it was read"); one already past its last
+claim check goes ahead. If the bump fails, consent is still off and only the
+consent checks apply. A Tidy confirm whose preview was shown before a
+withdrawal never turns consent back on: if its write goes ahead, consent stays
+off ("Keep my tab in order was turned off meanwhile, so it stays off"), and
+"Keep in order" saves nothing.
 
 With consent, a check that an update has nothing to write for reads the sheet
 afresh (even when a stored sheet would settle it) and arranges in the same
@@ -392,19 +396,19 @@ check. The update goes first, unchanged: if it writes or refuses, that is the
 check; a check never sends more than one batch. Otherwise the arrange plans
 from its own fresh read and writes if the plan is clean, or logs a skip with
 the reason. So a check that reaches the arrange's planning costs two Google
-reads, normally three when it writes (the read-back); one whose update
-refuses ends on its first read. The flag, the switch, the saved generation, the
-unresolved attempts and consent are checked again before the batch is sent; a
-withdrawal stops it, logged as "Keep my tab in order was switched off or no
-longer holds for your tab" or, when its generation bump is seen first, as "the
-tab changed since it was read". A withdrawal that commits after that final
-consent check can't stop that one batch, which may reach Google after "off"
-has succeeded; the batch only reorders and tidies, and the next check
-arranges nothing (an update it has work for is still written). After a roster change the order comes back at the next check with no
-update work, so frequent changes can delay it. A stored copy from an `.xlsx`
-upload has no Google tab IDs: the check then reads afresh when the other
-identities hold, while Admin shows "on hold" until a live read replaces the
-copy.
+reads, normally three when it writes (the read-back); one whose first fresh
+plan has update refusals ends on that read. The flag, the switch, the saved
+generation, the unresolved attempts and consent are checked again before the
+batch is sent; a withdrawal stops it, logged as "Keep my tab in order was
+switched off or no longer holds for your tab" or, when its generation bump is
+seen first, as "the tab changed since it was read". A withdrawal that commits
+after that final consent check can't stop that one batch, which may reach
+Google after "off" has succeeded; the batch only reorders and tidies, and the
+next check arranges nothing (an update it has work for is still written).
+After a roster change the order comes back at the next check with no update
+work, so frequent changes can delay it. A stored copy from an `.xlsx` upload
+has no Google tab IDs: the check then reads afresh when the other identities
+hold, while Admin shows "on hold" until a live read replaces the copy.
 
 The banner says "Ordered your tab: N rows moved (C cells)", "Tidied your tab
 (C cells)" when no player's row changed, or the reason; Admin's log marks the

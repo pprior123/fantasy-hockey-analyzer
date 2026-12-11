@@ -677,6 +677,22 @@ snapshot), each pinned by a test the reviewer saw fail against the old code. No 
   legacy rows; `apply` raises a private `_UnmigratedError` on a document without `rows`, and the helper then reads the
   legacy rows and runs `update_document` once more (its own retry budget, so at worst 2 × `TRIES`). A retry that sees
   `rows` uses them. A migrated document never reads the legacy one.
+- **TO-4b (done, `1fa2927`), accepted by team-lead:** `web/routes/sheet_tidy.py` and `sheet_tidy.html`.
+  - GET `/admin/sheet/tidy` suppresses the automatic check and forces a Yahoo fetch (every GET, the redirect after a
+    confirm included); its digest has its own salt (`fha-sheet-tidy-v1`, 600 s). POST `action=tidy|keep`. The page
+    keys on the code: success only when the code is None, no `release_failed`, and the kind is written or
+    `up_to_date`; every other code flashes the service's own message. `up_to_date` offers "Keep in order".
+  - POST `/admin/sheet/tidy/consent` only turns consent off, and works with `ARRANGE_ENABLED` False (team-lead's
+    answer to the developer, 2026-12-10: withdrawing is the safe direction). With the flag off the Tidy routes refuse
+    and Admin hides the link; the switch shows while a consent record is stored, "on hold" when it no longer holds.
+  - The Tidy confirm doesn't call `mark_checked` (a refused arrange mustn't skip the automatic sync for that
+    roster); it calls `record_manual_attempt_outcome` after `confirm_tidy`. The Tidy preview shows no
+    unresolved-attempt warning; the confirm refuses with `BLOCKED`'s text. A written result with `release_failed`
+    flashes as an error. `Services.spreadsheet_id` (from `LEAGUE_SHEET_ID`, `repr=False`); never rendered.
+  - The Update preview: an unresolved arrange attempt shows "An ordering write isn't confirmed yet: check the tab."
+    with the confirm disabled.
+  - Moved to TO-5: pin the `spreadsheet_id` wiring and `repr=False`, and the `record_manual_attempt_outcome` call;
+    the Admin log's wording for arrange codes (REASONS has none, and it doesn't say it was an ordering write).
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

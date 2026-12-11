@@ -60,8 +60,8 @@ SYNCED = s.TeamTab(
 )
 
 
-def test_arranging_is_off() -> None:
-    assert ARRANGE_ENABLED is False
+def test_arranging_is_on() -> None:
+    assert ARRANGE_ENABLED is True  # TO-6: the owner's answer (§0.1); tests of "off" patch it
 
 
 # ---------------------------------------------------------------- prepare_arrange

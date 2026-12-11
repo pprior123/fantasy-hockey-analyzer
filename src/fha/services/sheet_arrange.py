@@ -5,8 +5,8 @@ sheet read and the caller's fresh Yahoo roster to ``plan_arrange``.
 matches against it without persisting anything. It runs roster sync's full,
 unticked plan on that read and hands the planner exactly its rows, layout and
 roster, its verdict (``sync=``), the fresh read's exact salaries and the
-snapshot's row bindings: the rebinds' expectations are that same snapshot. Arranging is off
-(``ARRANGE_ENABLED``) until the owner confirms no formula depends on which row a
+snapshot's row bindings: the rebinds' expectations are that same snapshot. Arranging is on
+(``ARRANGE_ENABLED``) because the owner confirmed no formula depends on which row a
 player is in (§0.1); every entry point checks the flag, not this module.
 
 ``write_arrange`` writes that plan in one batch under an ``arrange`` attempt,
@@ -59,7 +59,11 @@ from fha.storage.repository import Repository, RepositoryError
 
 log = logging.getLogger(__name__)
 
-ARRANGE_ENABLED = False  # §0.1: True only after the owner's yes, recorded in DECISIONS (TO-6)
+# On (TO-6): the owner confirmed that no formula depends on which row a player is
+# in, only PAYROLL's total over the whole range (§0.1, §3; DECISIONS 2026-12-10
+# "Arranging the owner's tab: no formula depends on a player's row"). Setting it
+# False turns every arrange path off; withdrawing consent always works.
+ARRANGE_ENABLED = True
 
 
 @dataclass(frozen=True)

@@ -250,7 +250,16 @@ counts (from the league settings) are checked as invariants. On manual
 confirmation, the app fetches the Yahoo roster afresh, re-reads the sheet,
 and recomputes the plan. A failed Yahoo fetch stops the confirmation. A manual
 write requires the same digest as the owner's signed preview (valid for 10
-minutes). Both paths require every other tab to be protected against the
+minutes). Every write to the tab (manual or automatic, an update or an
+arrange, below) reads the tab's write generation just before the sheet read
+whose plan it sends, and claims it when it records its attempt; it sends
+nothing if another write holds a live claim ("another write is in progress"),
+if it found an expired claim, which it clears so the next request reads afresh
+("an earlier write was interrupted: try again"), or if another write started
+or finished since its read, or its own claim was lost or ran out before the
+send ("the tab changed since it was read"). It releases the claim after
+sending, whatever the result; a release that fails keeps other writes waiting
+up to 10 minutes, and the result says so. Both paths require every other tab to be protected against the
 service account as a whole tab
 (`protectedRanges`: no bounds, no unprotected ranges, not warning-only,
 `requestingUserCanEdit` false). The owner's tab must be editable by the
@@ -301,9 +310,93 @@ Both paths record each attempt before sending it and retain the record when
 its outcome is uncertain. The automatic path skips while an earlier result
 is unresolved. After the attempt's 10-minute window it retains the record
 until a fresh sheet read has been saved. The manual preview warns about
-unresolved writes and still permits confirmation. The follow-up request
+unresolved writes and still permits confirmation, except while an
+arranging write is unresolved ("an ordering write isn't confirmed yet"), which
+refuses it. The follow-up request
 shows a banner for writes, skips, failures and uncertain outcomes. Admin
 keeps the latest 50 of those results, omitting checks with nothing to change.
+
+**Arranging my tab.** Admin → **Tidy my tab** tidies and orders the owner's
+tab. It rewrites only the name, position, team and salary cells of player
+rows, as values: each matched row's name, position and team become what the
+app writes ("Last, First" and Yahoo's codes; the salary is never changed), and
+the counted range is ordered C, LW, RW, D, G, then rows with no recognisable
+position (the first position in the cell decides: `C,LW` is a C), by salary
+descending, then name, then the original row, within each. The players fill the counted range's
+player rows and its free blank rows in row order, so blank rows come last.
+Nameless salary lines (buyouts) and rows the parser skipped keep their place
+and are never written. The IR block is tidied in place: arranging never moves
+a player into, out of or between IR rows; only an update does that. No row is
+inserted, deleted or moved, and column A and every other cell are untouched,
+so PAYROLL is unchanged. This is safe because no formula in the league sheet
+depends on which row a player is in, only PAYROLL's total over the whole range
+(the owner, DECISIONS 2026-12-10 "Arranging the owner's tab: no formula
+depends on a player's row"). An arranged tab plans nothing.
+
+It refuses, with every reason, unless, from one fresh read: the tab is in sync
+(an update would change nothing and refuse nothing; otherwise "Update your tab
+first"); every named row in the counted range
+and the IR block is matched, each to a distinct player on the roster ("Row N
+needs a match: confirm it in Admin"); the name, position, team and salary
+columns are four distinct recognised columns ("your tab's position or team
+column isn't recognised"); no parsed cell of those rows holds a formula ("row
+N holds a formula"); every named row's salary is a whole number of dollars as
+read ("row N's salary isn't a whole-dollar number"); every player has a Yahoo
+name ("<id>'s name is missing from Yahoo"); and every final row reads as its
+own player ("rows N and M would read as the same player", "row N would read
+as <player>"). A row needing a match comes before "Update your tab first", so
+a typo is fixed in match review rather than written as a drop and an add.
+
+The page reads the sheet and the Yahoo roster afresh and shows the moves, the
+tidies, the pinned lines and the cells, under a signed preview valid for 10
+minutes. Its confirm re-reads both, re-plans, and writes only the same plan,
+through the same attempt record, write generation, protections, single batch
+and read-back as an update; the read-back also checks every salary exactly,
+PAYROLL unchanged, and that re-planning gives nothing. Row bindings whose key
+changes (a tidied name or position) move with their rows, all or none, by one
+compare-and-set, only after the read-back passes; if another binding changed
+during the write, nothing is overwritten and the result says the cells were
+written but the ordering isn't verified ("Open Tidy my tab again").
+
+**Keep my tab in order** is the owner's consent to arrange automatically. It is
+turned on only by a confirm on the Tidy page that fully succeeds ("Tidy and keep
+in order"), or, on a tab already arranged, by "Keep in order", which writes
+nothing to Google. It holds only for the spreadsheet, the tab (its title and
+Google tab ID), the Yahoo team and the tab's binding as they were when
+given; when any of them changes it stops holding, and Admin shows it "on
+hold" until Tidy my tab turns it on again. Admin's switch turns it off; that
+always works, arranging off included. When consent was stored, turning it off
+also bumps the write generation, so a write that read the tab before it
+refuses ("the tab changed since it was read"). A Tidy confirm whose preview
+was shown before a withdrawal still writes, but leaves consent off ("Keep my
+tab in order was turned off meanwhile, so it stays off"); "Keep in order" then
+saves nothing.
+
+With consent, a check that an update has nothing to write for reads the sheet
+afresh (even when a stored sheet would settle it) and arranges in the same
+check. The update goes first, unchanged: if it writes or refuses, that is the
+check; a check never sends more than one batch. Otherwise the arrange plans
+from its own fresh read and writes if the plan is clean, or logs a skip with
+the reason. So a check with no update work costs two Google reads, three when
+it writes (the read-back). The flag, the switch, the saved generation, the
+unresolved attempts and consent are checked again before the batch is sent; a
+withdrawal stops it, logged as "Keep my tab in order was switched off or no
+longer holds for your tab" or, when its generation bump is seen first, as "the
+tab changed since it was read". A withdrawal that commits after that final
+consent check can't stop that one batch, which may reach Google after "off"
+has succeeded; the batch only reorders and tidies, and the next check sends
+nothing. After a roster change the order comes back at the next check with no
+update work, so frequent changes can delay it. A stored copy from an `.xlsx`
+upload has no Google tab IDs: the check then reads afresh when the other
+identities hold, while Admin shows "on hold" until a live read replaces the
+copy.
+
+The banner says "Ordered your tab: N rows moved (C cells)", "Tidied your tab
+(C cells)" when no player's row changed, or the reason; Admin's log marks the
+entry "ordering write", with "N rows moved" or "Tidied your tab" and the cells
+on a full success.
+Arranging, manual or automatic, is off unless writing is on
+(`FHA_SHEET_WRITE=1`, the live sheet) and never runs in the demo.
 
 **League key:** Yahoo needs `{game_key}.l.8076`. Resolve the current NHL
 `game_key` at runtime (games endpoint, `game_codes=nhl`); never hardcode it —
@@ -783,7 +876,8 @@ A season label and toggle per §5.
    "Writing": the edits before → after, cap room before and after, a "drop
    this row" tick for rows awaiting review, and Confirm when writing is on;
    a Rosters badge links to it when the tab is out of date). With writing on,
-   Admin also shows **Auto-update my tab** and **Automatic updates**. The
+   Admin also shows **Auto-update my tab**, **Automatic updates**, **Tidy my
+   tab** and the **Keep my tab in order** switch (§4a "Arranging my tab"). The
    configuration includes the rating settings: divisor method (workbook by default, or
    per-82), divisor count (default 20; switching method pre-fills that
    method's default unless the owner typed a count), and GP floor fraction

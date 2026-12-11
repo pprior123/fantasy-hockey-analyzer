@@ -3218,3 +3218,68 @@ entry could later prove a false drop (TO-S2 point 3).
 **Alternatives.** Re-reading the bindings at the persist step: it can't tell
 which entries the plan was made from. A separate consent update after a full
 success (TO-4a): the race above. Details: `docs/plans/tab-order.md` §0.9.
+
+## 2026-12-10 — Tab order: arranging my tab (PR #36)
+
+**What.** The owner's tab can be tidied and ordered C, LW, RW, D, G (SPEC §4a
+"Arranging my tab"; plan `docs/plans/tab-order.md`). Arranging is its own plan
+kind (`plan_arrange`, `ArrangePlan`), run only on a tab already in sync: roster
+sync's plan, digest and refusals are unchanged. It rewrites the four player
+cells as values; no row is inserted, deleted or moved, and column A and every
+other cell are untouched, so PAYROLL is unchanged. It is safe because no
+formula depends on which row a player is in (the entry "Arranging the owner's
+tab: no formula depends on a player's row" above), and `ARRANGE_ENABLED` is
+now True.
+
+- **Manual:** Admin → Tidy my tab, a fresh sheet read and Yahoo roster, a
+  signed preview (10 minutes), then the confirm through sync's attempt record,
+  protections, single batch and read-back, with exact salaries; row bindings
+  move with their rows by one compare-and-set (entries "One bindings document"
+  and "Arrange bindings: one snapshot, every final key, once per tab" above).
+- **Consent, "Keep my tab in order":** saved only by a fully successful Tidy
+  confirm, or by "Keep in order" on an arranged tab; bound to the spreadsheet
+  (its hash), the tab's title and Google tab ID, the team and the tab's binding
+  revision, and "on hold" when any of them changes. Turning it off always
+  works: it bumps a consent revision (a confirm previewed before it leaves
+  consent off, `consent_withdrawn`) and, when consent was stored, the write
+  generation.
+- **Automatic:** with consent, a check that sync has nothing to write for
+  reads the sheet fresh and arranges in the same check; sync goes first and a
+  check sends at most one batch. Cost: two Google reads per check with no
+  sync work (the check's fresh read, then the arrange's own read with the
+  generation read just before it), three when it writes. Trade-off: after a
+  roster change the order returns only at the next check with no sync work.
+- **The write generation** (`write_generation`): every journaled write, sync
+  or arrange, manual or automatic, reads it before its sheet read, claims it
+  with its attempt and releases it after sending. Sync gains three refusals:
+  `write_in_progress` ("another write is in progress"), `write_interrupted`
+  ("an earlier write was interrupted: try again") and `generation_changed`
+  ("the tab changed since it was read"); a manual sync also refuses while an
+  ordering write is unresolved (`arrange_unconfirmed`).
+- **Accepted:** a withdrawal committing after the automatic arrange's final
+  consent read can't stop that one batch, which may reach Google after "off"
+  succeeded (by event order; the batch is a reversible permutation, and
+  closing the window would make withdrawal wait on or be refused by a write in
+  flight). A withdrawal with consent stored also makes a sync or Tidy that
+  read the generation before it refuse with `generation_changed`, and an
+  automatic arrange it stops logs `generation_changed` rather than
+  `consent_off` when the bump is seen first.
+
+**Why.** The owner asked for the order and a one-time clean-up of old rows
+(2026-12-10). Ordering inside every sync write (plan v1, v2) met drops, adds,
+unmatched rows and IR moves in one plan and failed two reviews; a separate
+kind on an in-sync tab keeps sync as it was. The signed first preview means
+the owner sees the permutation before consenting to automatic ones.
+
+**Alternatives.**
+- Ordering inside every roster-sync write (v1, v2): rejected, above.
+- Whole-row moves (`moveDimension`) or `sortRange`: they move cells the app
+  may not read and rewrite references, and `sortRange` can't express this
+  order.
+- Pinning rows with formulas, `???` or fractional salaries: refusing with the
+  row named is simpler and costs only the ordering.
+- Leaving an unmatched row as is: a kept typo row beside an add would list one
+  player twice and count his salary twice; it goes to match review first.
+- A switch without a signed preview: the first permutation must be seen.
+
+Details and the review history: `docs/plans/tab-order.md` §0, §1, §4 and §5.

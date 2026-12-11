@@ -1,6 +1,6 @@
 # Plan: keep my tab ordered C, LW, RW, D, G, and tidy its old rows
 
-Status: **approved, v3.4 (§0.9 after the strategy check TO-S2, sound with changes, 4 points folded in)**, 2026-12-10. Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turns arranging on. The owner needs no review of plans.
+Status: **implemented, arranging on (TO-6)**, 2026-12-10; plan approved as v3.4 (§0.9 after the strategy check TO-S2, sound with changes, 4 points folded in). Redesigned after TO-P1 and TO-P2 (both not ready) and the strategy check TO-S1 (sound with changes); TO-P3 (not ready, 7 findings) is folded in. TO-P4 (ready with changes, 1 High) adds phase TO-3a, conditional binding writes. Triage in §4. The owner's answer on formulas (§3) met the enabling prerequisite; TO-6 turned arranging on. The owner needs no review of plans.
 
 ## The request
 
@@ -67,7 +67,7 @@ that's not needed anymore".
      over the whole range and the summary's CAP and PAYROLL references are fine.
    - **Enforced in code:** the module constant `ARRANGE_ENABLED = False`. Every entry point checks it server-side:
      the Tidy preview and confirm, the zero-edit consent, and the automatic arrange step. While it is False they
-     refuse ("ordering isn't enabled yet"). TO-6 sets it True only after the owner's yes, recorded in DECISIONS.
+     refuse ("ordering isn't enabled yet"). TO-6 set it True after the owner's yes (§3), recorded in DECISIONS.
 2. **A separate pure planner, `plan_arrange(rows, layout, roster, bindings) -> ArrangePlan`.** `plan_update`, its
    refusals and its tests are untouched. `ArrangePlan` has `changes`, `edits`, `refusals`, `rebinds` and `kind =
    "arrange"`. Its changes are `move` (a player's four cells change row) and `tidy` (a row's text is rewritten,
@@ -187,8 +187,8 @@ that's not needed anymore".
      roster changes can delay it. Recorded in DECISIONS.
    - Any unresolved attempt, of either kind, blocks both, as today.
    - With the switch off, nothing changes, fast path included.
-   - Banner and log: "Ordered your tab: N rows moved", "Tidied your tab (N cells)" when no row moved, or the
-     reason.
+   - Banner: "Ordered your tab: N rows moved (C cells)", "Tidied your tab (C cells)" when no row moved, or the
+     reason; Admin's log: "ordering write", with "N rows moved" or "Tidied your tab" and the cells (TO-5, TO-F6).
 8. **Unchanged:** roster sync's plan and digest, the cached no-change path, and SPEC §4a's other rules. **Changed
    for sync (TO-R1, TO-S2):** its write takes part in the write generation (§0.9), so it gains two refusals, "another
    write is in progress" and "the tab changed since it was read"; its lost-answer check reads values only (TO-3b);
@@ -821,6 +821,22 @@ send cutoff is the final consent snapshot. Nothing to triage. Next: TO-6.
     first), not `consent_off`; `consent_off` shows when the bump failed or hasn't landed. TO-6's SPEC text must not
     promise `consent_off` there. An attempt recorded during the caller's `before_post` is no longer seen before the
     send; only an unclaimed (legacy) writer could do that, since a claiming writer is refused by the held claim.
+- **TO-6 (done):** `ARRANGE_ENABLED = True`. Only `test_arranging_is_off` relied on the default (the full suite
+  with the flag flipped failed nothing else); it became `test_arranging_is_on`. Every test of "off" already patches
+  the flag to False, and the suites that test "on" keep their autouse patch to True. New
+  `tests/unit/web/test_arranging_on.py`, with no patch: Admin offers Tidy my tab and the switch on the default
+  flag, and with no sheet writer (`FHA_SHEET_WRITE` unset) the Tidy page refuses, its POST is 404, no automatic
+  trigger is served, the automatic POST is 404 and nothing is written or logged. Hand-broken four ways (the flag,
+  Admin's writer check, the Tidy GET's writer check, `auto_writing_available`); each fails it.
+  - SPEC §4a: sync's generation refusals are in "Writing" (where the confirm's checks are listed), the manual
+    sync's `arrange_unconfirmed` refusal in the attempts paragraph, and "Arranging my tab" after it. The automatic
+    withdrawal is described by what is logged: `consent_off`'s reason, or `generation_changed` when the bump is
+    seen first (TO-F7). The Admin log's wording is quoted from `admin.html`, which differs from the banner's; the manual confirm's
+    `consent_withdrawn` and `ordering_unverified` texts from `sheet_tidy.py` and `sheet_arrange.py`, not the automatic
+    path's `REASONS`; an arrange refused for sync refusals says only "Update your tab first" (§0.3's "the sync page
+    shows them" is the Update page, not the Tidy page).
+    SPEC §7 Admin names Tidy my tab and the switch. DECISIONS "2026-12-10 — Tab order: arranging my tab (PR #36)";
+    CLAUDE.md "Stay in scope" gains one clause.
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

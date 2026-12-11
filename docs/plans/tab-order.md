@@ -402,6 +402,8 @@ planner boundary (TO-P2 F8).
      position and team too (F8).
    - **TO-F4** (after TO-R2): its two Medium findings, the last check's clock and the legacy read only when
      unmigrated. Then **TO-R3**, a narrow re-check of TO-F4.
+   - **TO-F5 and TO-F6** (after TO-R4, before TO-6): consent withdrawal races (findings 1, 2, 4), then the upload
+     cache, Admin's read, route tests and TO-5's notes (3, 5, 6). Then **TO-R5**, a narrow re-check.
    - **TO-R2** (narrow re-check of TO-F1 to TO-F3) names in its scope: the migration, crash takeover, a failed
      release, and the same-team rebind.
 6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
@@ -565,6 +567,26 @@ accepted.
 Both TO-R2 findings closed (the last check's clock after the generation read; the legacy read only for an unmigrated
 snapshot), each pinned by a test the reviewer saw fail against the old code. No new High or Medium. Gates green
 (3291 passed, 43 skipped). The TO-R1 fix round is complete; next TO-4b, then TO-5.
+
+### TO-R4 (implementation review of TO-4a, TO-4b, TO-5, quality-mgr, 2026-12-10, at `c5b75e5`): changes needed, 3 Medium + 3 Low
+
+team-lead checked each against the code (`sheet_tidy.py:210-218, 288-295, 328-365`; `sheet_update.py:585-600`;
+`sheet_auto.py:376-385, 474-482, 513-520`; `routes/admin.py:240, 320-326`; `routes/sheet_tidy.py:141, 172-174`). All
+accepted. Privacy: no issue found.
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | Medium | A Tidy confirm in flight restores consent after the owner withdraws it (the rebinds' `also` re-adds it; zero-edit too). | Withdrawal bumps a `consent_rev` in the bindings document; both manual saves capture it at plan time and save consent only while it is unchanged. The rebinds still settle for a verified batch; the result says consent stayed off. TO-F5. |
+| 2 | Medium | The automatic arrange can send after a withdrawal that lands during the last check's journal reads (consent is checked first). | Withdrawal also bumps the write generation (after the bindings update), so a claimed write's `_still_claimed` fails; the TO-R3 deadline check is kept. Test the late interleaving with zero batches. TO-F5. |
+| 3 | Medium | An uploaded fallback copy (no tab IDs) suppresses automatic arranging despite valid live consent. | When the cached copy can't establish tab identity, decide from the stored consent and the current binding whether a live read is needed; the tab ID is checked on the fresh read before a batch. Tests: upload cache with an unchanged tab ID, and with a recreated tab. TO-F6. |
+| 4 | Low | Zero-edit "Keep in order" can save consent while an attempt that appeared during its fresh read is unresolved. | Re-check the blocker after the fresh plan, before the consent save. TO-F5. |
+| 5 | Low | Admin's consent lookup repeats the bindings read; its failure takes Admin down (503) with arranging off. | Derive the switch state from the bindings snapshot Admin already reads. TO-F6. |
+| 6 | Low | Route tests don't pin the POST's forced Yahoo fetch or that a refused Tidy leaves the roster eligible for the automatic sync. | Tests with a warm cache and a change first seen by the POST; after a refusal a normal page still dispatches the check. TO-F6. |
+
+TO-5's open notes (reviewer's view, team-lead's call): the redundant attempt check in `_arrange`'s `before_write`
+stays (harmless; removing it changes error precedence). The two weak tests are strengthened (consent-off seen through
+the banner; the missing-team test asserts `problem_no_team` and zero live reads), and a tidy-only success reads
+"Tidied your tab (N cells)": TO-F6. The two-read cost stands (§0.7); TO-6 documents it.
 
 ## 5. Implementation notes
 

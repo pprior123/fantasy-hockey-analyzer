@@ -254,6 +254,14 @@ that's not needed anymore".
      roster as proof). A row whose stored player left the roster and that matches nobody keeps its entry, so the
      left-the-roster rule is unchanged. Cost: a stale key holding a player stops his new key being saved
      automatically (he is still matched on every page) until a confirm or a rebind replaces it.
+   - **Withdrawing consent (TO-R4 findings 1, 2; TO-F5).** Withdrawal removes consent and bumps `consent_rev` in one
+     update of the bindings document; a manual consent save adds consent only while `consent_rev` is still the
+     plan's. Then, if consent was stored, it bumps the write generation, so a claimed automatic arrange fails its
+     last check. **Accepted residual window (team-lead, 2026-12-10):** a withdrawal committing after the last check's
+     generation read and before Google receives the batch can't be seen; one already-planned arrange can then land
+     just after "off" succeeded. It is sub-second, the batch is a permutation (PAYROLL unchanged) and reversible, and
+     closing it would make withdrawal wait on or be refused by a write in flight, while turning consent off must
+     always work. TO-6 records it in SPEC §4a.
    - **Local JSON is single-writer (F6).** It is the dev store and refuses to run on Vercel; the Repository contract
      and SPEC §3 say its conditional put is atomic only within one serialized writer for the whole file. Firestore
      enforces the condition on the server.
@@ -739,6 +747,20 @@ the banner; the missing-team test asserts `problem_no_team` and zero live reads)
     first); two weak tests (`test_arrange_codes_have_their_own_wording`,
     `test_the_team_key_of_a_missing_team_never_arranges`); SPEC §4a and DECISIONS record the read cost and
     `consent_off`.
+- **TO-F5 (done, `fe74a7d`), accepted by team-lead:** `league_sheet.CONSENT_REV`; `Bindings.consent_rev`;
+  `ArrangeUpdate.consent_rev` from the arrange's one snapshot. `sheet_tidy._Consent` adds consent only while the
+  document's `consent_rev` equals the plan's, else leaves it off and the rebinds still land: a confirm returns
+  `written`/`consent_withdrawn` ("... so it stays off"), zero-edit Keep `refused`/`consent_withdrawn`.
+  - `withdraw_consent` bumps `consent_rev` on every withdrawal while a bindings document exists (consent stored or
+    not); it bumps the write generation (`sheet_update.bump_generation`, owner and deadline untouched) only when
+    consent was stored. A failed generation bump after a successful withdrawal shows success and logs a warning.
+  - Collateral, accepted: a sync or Tidy that read `G0` before a withdrawal (consent stored) refuses
+    `generation_changed`, and a withdrawal before the automatic arrange's claim logs `generation_changed`, not
+    `consent_off`.
+  - Keep in order re-checks the attempt blocker after its fresh plan, before the bindings update (attempts are
+    another document; a small window remains).
+  - The page flashes `consent_withdrawn` as an error with the service's message (not pinned by a route test).
+  - The residual window after the last check is accepted (§0.9 "Withdrawing consent").
 - **TO-3b:** `prepare_arrange` builds `salary_exact` from the fresh `SheetRow.salary_exact`. A rebind whose `how` is
   None stores the row's `RowMatch.how` from the same fresh match.
 - **TO-3b:** an attempt record with no `kind` (every record from before this change,

@@ -258,11 +258,17 @@ that's not needed anymore".
    - **Withdrawing consent (TO-R4 findings 1, 2; TO-F5).** Withdrawal removes consent and bumps `consent_rev` in one
      update of the bindings document; a manual consent save adds consent only while `consent_rev` is still the
      plan's. Then, if consent was stored, it bumps the write generation, so a claimed automatic arrange fails its
-     last check. **Accepted residual window (team-lead, 2026-12-10):** a withdrawal committing after the last check's
-     generation read and before Google receives the batch can't be seen; one already-planned arrange can then land
-     just after "off" succeeded. It is sub-second, the batch is a permutation (PAYROLL unchanged) and reversible, and
-     closing it would make withdrawal wait on or be refused by a write in flight, while turning consent off must
-     always work. TO-6 records it in SPEC §4a.
+     last check. **TO-R5 (TO-F7):** the manual save's revision is the **preview's** (signed in the confirm token), not
+     the confirm's fresh snapshot's, so a withdrawal at any point after the preview leaves consent off. The automatic
+     arrange's last check reads the authoritative consent, its identities and `consent_rev` (equal to the plan's),
+     **after** the attempt blocker and the generation read, and samples the deadline after that read; withdrawal
+     then stops the send without relying on the generation bump (a failed bump, or an overlapping "off" that
+     returns before the first one's bump). **Accepted residual window (team-lead, 2026-12-10; TO-R5 accepted):**
+     by event order, a withdrawal committing after the last check's consent read can't be seen; that one
+     already-authorized batch can land after "off" succeeded. The time between that read and Google receiving the
+     batch isn't bounded by the code. The batch is a permutation (PAYROLL unchanged) and reversible, and closing the
+     window would make withdrawal wait on or be refused by a write in flight, while turning consent off must always
+     work. TO-6 records it in SPEC §4a by event order.
    - **Local JSON is single-writer (F6).** It is the dev store and refuses to run on Vercel; the Repository contract
      and SPEC §3 say its conditional put is atomic only within one serialized writer for the whole file. Firestore
      enforces the condition on the server.
@@ -413,6 +419,8 @@ planner boundary (TO-P2 F8).
      unmigrated. Then **TO-R3**, a narrow re-check of TO-F4.
    - **TO-F5 and TO-F6** (after TO-R4, before TO-6): consent withdrawal races (findings 1, 2, 4), then the upload
      cache, Admin's read, route tests and TO-5's notes (3, 5, 6). Then **TO-R5**, a narrow re-check.
+   - **TO-F7** (after TO-R5, before TO-6): the two withdrawal findings (the preview's signed `consent_rev`; the
+     automatic last check's consent read last). Then **TO-R6**, a narrow re-check of TO-F7.
    - **TO-R2** (narrow re-check of TO-F1 to TO-F3) names in its scope: the migration, crash takeover, a failed
      release, and the same-team rebind.
 6. **TO-5: the automatic path.** §0.7: a fresh read with consent, one batch per check, the re-checks (consent,
@@ -596,6 +604,22 @@ TO-5's open notes (reviewer's view, team-lead's call): the redundant attempt che
 stays (harmless; removing it changes error precedence). The two weak tests are strengthened (consent-off seen through
 the banner; the missing-team test asserts `problem_no_team` and zero live reads), and a tidy-only success reads
 "Tidied your tab (N cells)": TO-F6. The two-read cost stands (§0.7); TO-6 documents it.
+
+### TO-R5 (narrow re-check of TO-F5, TO-F6, quality-mgr, 2026-12-10, at `d4a86b5`): changes needed, 2 Medium
+
+TO-R4 findings 3 to 6 closed, TO-5's notes handled. team-lead checked both against the code
+(`sheet_arrange.py:103-111`: the sheet is read before the bindings snapshot whose `consent_rev` the confirm uses;
+`sheet_tidy.py:105-117`: the digest has no revision; `sheet_tidy.py:280-288`: the bump runs only when consent was
+stored in this call and its failure is logged; `sheet_update.py:606-616`: the caller's `before_post` runs before
+the blocker and `_still_claimed`, whose clock sample is the last). Both accepted.
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | Medium | A confirm (or a reused zero-edit preview) re-enables consent when the withdrawal lands during its fresh sheet read: the revision comes from the snapshot read after it. | The confirm token signs the preview's `consent_rev` with the digest; `_Consent` uses that revision, so any withdrawal after the preview leaves consent off (`consent_withdrawn`; the rebinds still land). Tests: withdrawal during the fresh read, for Tidy and zero-edit Keep, and a reused preview token after an off. TO-F7. |
+| 2 | Medium | A claimed automatic arrange can still send after a completed withdrawal when the generation bump fails, or when an overlapping "off" returns before the first one's bump. | The last check reads the authoritative consent (identities and `consent_rev` equal to the plan's) after the attempt blocker and the generation read, and samples the deadline after it. Tests: a failed bump and an overlapping off, each with a claimed writer, zero batches. TO-F7. |
+
+Accepted by the reviewer: the cutoff after the final authorization read (SPEC §4a describes it by event order, not
+as sub-second; §0.9 corrected) and the collateral `generation_changed` refusals.
 
 ## 5. Implementation notes
 

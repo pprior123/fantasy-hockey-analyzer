@@ -659,6 +659,15 @@ which reads again). All accepted; team-lead gives the exact text in TO-F9.
 | 2 | Low | "Both confirms refuse while an attempt is unresolved" overstates the no-edit confirm. | The batch and Keep's consent save are refused; a confirm finding the tab arranged sends nothing (up to date). TO-F9. |
 | 3 | Low | "A check whose update refuses ends on its first read" is too broad. | Scoped to update refusals in the first fresh plan. SPEC and DECISIONS. TO-F9. |
 
+### TO-R9 (narrow re-check of TO-F9, quality-mgr, 2026-12-10, at `cddb10f`): changes needed, 1 Low
+
+TO-R8 findings 2 and 3 closed; finding 1 reduced to one Low. team-lead checked it (`sheet_update.py:614-621`: after
+`_claim_deadline` the journal still runs `before_post`, then the deadline). Accepted.
+
+| # | Severity | Finding | Resolution |
+|---|---|---|---|
+| 1 | Low | "One already past its last claim check goes ahead" ignores the checks after it (the automatic consent check, the deadline). | Say a bump after that check can't change the generation it already read, but the later checks still apply. SPEC, DECISIONS and the plan's TO-F9 note. TO-F10. |
+
 ## 5. Implementation notes
 
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does

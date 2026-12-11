@@ -621,6 +621,12 @@ the blocker and `_still_claimed`, whose clock sample is the last). Both accepted
 Accepted by the reviewer: the cutoff after the final authorization read (SPEC §4a describes it by event order, not
 as sub-second; §0.9 corrected) and the collateral `generation_changed` refusals.
 
+### TO-R6 (narrow re-check of TO-F7, quality-mgr, 2026-12-10, at `430d6ce`): approve
+
+Both TO-R5 findings closed; the reviewer's TO-R5 reproductions rerun and pass; zero new High or Medium. Manual sync
+and Tidy keep their attempt and claim guards; the deadline is sampled after the final awaited check. The accepted
+send cutoff is the final consent snapshot. Nothing to triage. Next: TO-6.
+
 ## 5. Implementation notes
 
 - **TO-4:** the Tidy preview sets `request.state.suppress_sheet_auto = True`, as the manual Update preview does

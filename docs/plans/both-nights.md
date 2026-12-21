@@ -1,7 +1,7 @@
 # Plan: Players "Tonight + tomorrow" means both nights
 
-Status: **draft**, 2026-12-21, for quality-mgr's plan review (BN-P1). The owner needs no review of plans
-(2026-11-27); team-lead decides the details below.
+Status: **approved**, 2026-12-21, after quality-mgr's plan review (BN-P1: ready with changes, 4 findings, all
+accepted; triage in §6). The owner needs no review of plans (2026-11-27); team-lead decides the details below.
 
 The owner's request (2026-12-21, relayed by the operator, `fha-team/docs/relay-2026-12-21-both-nights.md`): "when I
 choose 'Today and tomorrow' in the players window, it seems like it is showing players that play 'today OR
@@ -25,8 +25,13 @@ domain code changes, so no mutmut run.
 ## 1. What changes
 
 - `src/fha/web/routes/players.py:142-147`: `playing` becomes the **intersection** of the slates' team sets, not
-  the union. With one slate it is the same set, so Tonight is untouched. `zero_gp_hidden`, the Show more partial
-  and the slate fingerprint already take the same `playing` or the same slates, so they follow without change.
+  the union. With one slate it is the same set, so Tonight is untouched. `zero_gp_hidden` and the Show more
+  partial already take the same `playing`, so they follow.
+- **The two-day fingerprint changes** (BN-P1 F1): `slate_fingerprint` (`players.py:82-93`) hashes only the game
+  labels, so a phone tab opened before the deploy would page the both-nights list under its either-day rows with no
+  reload prompt. Add a filter revision to the **two-day** hash only (e.g. `_labels_hash(["both", [labels...]])`);
+  the one-day fingerprint stays as pinned. Test: a Show more link carrying the old two-day fingerprint (the current
+  formula, computed in the test) gets the existing reload response, not rows.
   Update the comment at :142 and `players_table.py:67` ("0 off, 1 tonight, 2 tonight and tomorrow (both)").
 - The new note (§0, last row): built in the Players route (not in `format.schedule_notes`, which Rosters shares),
   appended after `schedule_notes(slates)`, a `Markup` literal template with `weekday(slates[1].date)` escaped.
@@ -43,11 +48,21 @@ domain code changes, so no mutmut run.
     Add the mirror case (games tonight, none tomorrow): empty, "No games Sat.", no new note.
   - New: both days have games, no shared team (e.g. tomorrow `Game("NYR", "DAL", ...)`): empty list, chip lit,
     "No team plays tonight and Sat." shown once. With a shared team (default fixtures) the note is absent; with
-    `tonight=1` it is absent; on Rosters `?tonight=2` with the same no-overlap slates it is absent.
-  - `test_links_forms_and_paging_carry_the_two_day_option_and_search_drops_it` needs Show more, i.e. more than one
-    page of free agents playing **both** nights. Under AND, `GAMES` tonight with `TOMORROW_GAMES` leaves only BOS.
-    Give that test a tomorrow slate that overlaps enough (e.g. tomorrow = `GAMES` shifted a day) so paging still
-    shows; don't weaken the `show_more(page) is not None` assert.
+    `tonight=1` it is absent; on Rosters `?tonight=2` with the same no-overlap slates it is absent. Exercise the
+    note on a second weekday too (BN-P1 F4), so "Sat" is shown to come from tomorrow's date, not a literal.
+  - **Every two-day paging test** (BN-P1 F2) needs more than one page playing **both** nights; `GAMES` tonight with
+    `TOMORROW_GAMES` shares only BOS, CHI, DAL and NYR (39 free agents, 68 players), below a page. That covers
+    `test_links_forms_and_paging_carry_the_two_day_option_and_search_drops_it`, the tomorrow-only reload and the
+    unchanged-slate append tests (both through `_paged`, which asserts `links is not None`), and the Gm colspan
+    test's new-night branch. Give each a tomorrow slate with enough shared teams (e.g. most of `GAMES` again);
+    in the label-change case keep tomorrow's matchups and change only a start time. Keep some tonight-only and
+    tomorrow-only teams in the append fixture and assert the partial holds the exact next slice of the
+    both-nights list. Don't weaken any `show_more`/`links is not None` assert.
+  - **Marks, Gm and weekday tests** (BN-P1 F3): the marks test reads a DAL row (tomorrow only, so filtered out):
+    use a shared team, with its second game untimed to keep the `Sat @CHI`-style assert. The Gm test's
+    `NYR == "1"` / `TBL == "1"` under `tonight=2`: assert both are absent there and every listed Gm is `2`; keep
+    the Tonight and unfiltered checks. The week-boundary test (empty Sunday, a `Mon @BOS` mark): give that team a
+    Sunday game too so the Monday mark is on a row the filter renders.
   - A Rosters guard: `test_..._rosters_...` already pin that Rosters' marks, count and Gm cover both days and
     filter nobody; confirm one asserts a tomorrow-only player (NYR) is still listed on Rosters with `tonight=2`
     and add that assert if none does.
@@ -59,8 +74,9 @@ domain code changes, so no mutmut run.
     (owner, 2026-12-21)".
   - **SPEC §7** item 1 (lines 799-806): "It keeps players whose teams play on either day." → "It keeps players
     whose teams play on both days (owner, 2026-12-21): an off day on either date empties the list, and when both
-    days have games but no team plays both, a note says \"No team plays tonight and Sat.\"" After "(0–2)" add:
-    "With the filter on, every listed count is 2." Rosters' text (§7 item 2) is unchanged.
+    days have games but no team plays both, a note says so, naming tomorrow's weekday (\"No team plays tonight and
+    Sat.\")." After "(0–2)" add: "With `tonight=2` and its filter on, every listed count is 2." Rosters' text (§7
+    item 2) is unchanged.
   - **DECISIONS**: the new entry in §2 below, appended at the end. The 2026-11-27 entry is not rewritten.
 
 ## 2. The DECISIONS entry (exact text; developer reflows to 80 columns as the file does)
@@ -115,7 +131,18 @@ None for the owner.
 
 ## 6. Review
 
-(quality-mgr BN-P1 and the triage go here.)
+### BN-P1 (quality-mgr, at `e89c88c`): ready with changes, 4 findings (1 Medium, 2 Low, 1 Nit)
+
+Report: `fha-team/docs/reports/BN-P1-quality-mgr.md`. Each finding checked against the code.
+
+| # | Sev | Finding | Triage |
+|---|---|---|---|
+| F1 | Medium | Two-day Show more links issued before the deploy keep the same fingerprint (labels only), so an open tab pages the both-nights list under either-day rows with no reload. | **Accepted.** Checked: `slate_fingerprint` hashes only labels (`players.py:82-93`). §1: a filter revision in the two-day hash only, one-day pin kept, and a test that an old two-day fingerprint gets the reload. |
+| F2 | Low | The plan's "leaves only BOS" was wrong for `GAMES` × `TOMORROW_GAMES` (BOS, CHI, DAL, NYR: below a page); four paging tests need overlapping slates. | **Accepted.** My error (BOS-only holds for the default `GAME` tonight, not `GAMES`). §1 lists all four tests and the exact-slice assert. |
+| F3 | Low | Marks (DAL), Gm (NYR/TBL = 1) and week-boundary (Mon mark) tests rest on rows the AND filter drops. | **Accepted.** §1 names each change. |
+| F4 | Nit | "Sat" is an example; SPEC's count sentence should name `tonight=2`. | **Accepted.** §1: second-weekday test; SPEC wording adjusted. |
+
+Approved by team-lead with these changes, 2026-12-21.
 
 ## 7. Implementation notes
 

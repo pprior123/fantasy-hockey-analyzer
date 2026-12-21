@@ -62,12 +62,12 @@ Phase 1".)
   read-only. See §4a "Writing" and DECISIONS, "Automatic league sheet updates".
 - **Tonight's NHL games** appear beside players on Players and Rosters.
   The Players **Tonight** chip filters to teams with a game today in Eastern
-  time, and **Tonight + tomorrow** to teams with a game today or the next
-  Eastern date. With either option, a **Gm** column counts each team's games
-  in those days. The owner asked for Gm on 2026-11-27, so it comes ahead of the
-  Phase 2 "games-this-week counts" candidate (§10). Ratings and roster
-  recommendations are outside this feature's scope (DECISIONS, "Tonight +
-  tomorrow").
+  time, and **Tonight + tomorrow** to teams with a game both today and the
+  next Eastern date (owner, 2026-12-21). With either option, a **Gm** column
+  counts each team's games in those days. The owner asked for Gm on
+  2026-11-27, so it comes ahead of the Phase 2 "games-this-week counts"
+  candidate (§10). Ratings and roster recommendations are outside this
+  feature's scope (DECISIONS, "Tonight + tomorrow").
 - **Suggest adds** (owner, 2026-11-27): for the owner's roster, the free agent
   adds worth the most over the rest of the matchup week (or next week), each
   with its best drop. The value of a swap is its **Week +**: TTLTST × the
@@ -797,13 +797,17 @@ A season label and toggle per §5.
    a reload if Eastern midnight passed. If the schedule is unavailable, the
    page shows the normal list for its other filters and leaves Tonight unlit.
    **Tonight + tomorrow** (`tonight=2`) is a second chip, exclusive with
-   Tonight. It keeps players whose teams play on either day. It filters only
-   when both days' schedules are available; otherwise the page shows the
-   normal list and a note names the missing day. With this option on,
-   tomorrow's marks follow tonight's, each prefixed with the weekday
-   (`Sat vs NYR 1:00p`). With either chip's parameter set, a **Gm** column
-   after Team counts the team's games in the chosen days (0–2). It is not
-   sortable, and it shows a dash when a needed day is unavailable.
+   Tonight. It keeps players whose teams play on both days (owner,
+   2026-12-21): an off day on either date empties the list, and when both
+   days have games but no team plays both, a note says so, naming tomorrow's
+   weekday ("No team plays tonight and Sat."). It filters only when both
+   days' schedules are available; otherwise the page shows the normal list
+   and a note names the missing day. With this option on, tomorrow's marks
+   follow tonight's, each prefixed with the weekday (`Sat vs NYR 1:00p`).
+   With either chip's parameter set, a **Gm** column after Team counts the
+   team's games in the chosen days (0–2). With `tonight=2` and its filter
+   on, every listed count is 2. It is not sortable, and it shows a dash when
+   a needed day is unavailable.
 2. **Rosters** — team picker (default: the owner's team). The team's players
    with the same metrics, plus the team profile (§5: mean norm per category
    with standard deviation, and mean TTLTST), payroll, cap room (over-cap in

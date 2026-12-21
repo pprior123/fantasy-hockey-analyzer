@@ -3311,3 +3311,32 @@ build time, not quota. Turning off previews for feature branches
 (`git.deploymentEnabled`): it would remove the previews the merge gate
 checks. A paid plan: the owner declined. The owner chose batching
 (2026-12-11).
+
+## 2026-12-21 — Players: Tonight + tomorrow means both nights
+
+**What.** On Players, the Tonight + tomorrow chip (`tonight=2`) keeps only
+players whose NHL team has a game tonight and on the next Eastern date. It
+was either day ("2026-11-27 — Tonight + tomorrow"). The owner asked for it
+(2026-12-21): "I really want the AND." This replaces the Players filter of
+that entry; the rest of it stands. Rosters is unchanged: its chips choose the
+days for the marks, the count and Gm, and filter nobody. Plan:
+`docs/plans/both-nights.md`.
+
+**Label.** It stays "Tonight + tomorrow": the owner already reads it as both
+nights, and Rosters uses the same label for the same two days.
+
+**Gm.** It stays. While the filter applies, every listed count is 2, as every
+count is 1 under Tonight; it keeps the layout steady and still shows the dash
+on the unfiltered list when a day is unavailable.
+
+**Missing or empty days.** The filter still applies only when both days'
+schedules are available, fresh or stale; otherwise the normal list, the chip
+unlit and a note naming the missing day. It never falls back to one day or to
+either day: tonight alone would list players who may not play tomorrow. An off
+day counts as available, so an off day on either date empties the list. When
+both days have games but no team plays both, a note says so ("No team plays
+tonight and Sat."), so the empty list isn't mistaken for a fault.
+
+**Alternatives.** A third chip (keep either-day, add both): not asked; the
+owner wants this chip changed. Renaming it "Both nights": clearer alone, but
+it would differ from Rosters' chip for the same two days.

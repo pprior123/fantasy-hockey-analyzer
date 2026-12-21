@@ -146,4 +146,9 @@ Approved by team-lead with these changes, 2026-12-21.
 
 ## 7. Implementation notes
 
-(BN-1 goes here.)
+BN-1 (developer, 2026-12-21). After the one-line change the suite failed 11 tests, all in
+`tests/unit/web/test_tonight_tomorrow.py` and all listed in §1; each now expects AND. Paging fixtures use
+`TOMORROW_PAGED` (tomorrow shares 24 of tonight's teams; ANA and BUF tomorrow only; TBL, EDM, LAK and SEA tonight
+only). The note is `_no_team_plays_both` in `players.py`, after `schedule_notes(slates)`. Hand checks: reverting the
+intersection fails 7 tests, dropping the fingerprint revision fails the old-link test, and dropping the overlap
+check fails the note test.

@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from markupsafe import Markup
 
 from fha.domain.schedule import mark
 from fha.services.players_table import (
@@ -25,7 +26,14 @@ from fha.services.schedule import Tonight, eastern_date, nights
 from fha.web.app import render, services
 from fha.web.auth import safe_next
 from fha.web.data import page_data, season_param, view_param
-from fha.web.format import day_labels, game_count, game_label, schedule_notes, url
+from fha.web.format import (
+    day_labels,
+    game_count,
+    game_label,
+    schedule_notes,
+    url,
+    weekday,
+)
 
 router = APIRouter()
 
@@ -82,7 +90,8 @@ def _labels_hash(labels: object) -> str:
 def slate_fingerprint(slates: tuple[Tonight, ...]) -> str:
     """What "Show more" checks, so it never appends rows from a different slate.
     One day: as before the two-day option (pinned in the tests); two: both days'
-    labels, each ``off`` when unavailable."""
+    labels, each ``off`` when unavailable, under the "both" revision, so a link
+    issued while the filter kept either day reloads (plans/both-nights.md)."""
 
     def labels(slate: Tonight) -> dict[str, str | None] | str:
         if slate.state == "unavailable":
@@ -92,7 +101,17 @@ def slate_fingerprint(slates: tuple[Tonight, ...]) -> str:
     if len(slates) == 1:
         one = labels(slates[0])
         return one if isinstance(one, str) else _labels_hash(one)
-    return _labels_hash([labels(slate) for slate in slates])
+    return _labels_hash(["both", [labels(slate) for slate in slates]])
+
+
+def _no_team_plays_both(slates: tuple[Tonight, ...]) -> list[Markup]:
+    """Two days, both with games, and no team in both: say so, so the empty
+    list explains itself (plans/both-nights.md §0). Players only."""
+    if len(slates) != 2 or any(s.state == "unavailable" or not s.games for s in slates):
+        return []
+    if set(slates[0].games) & set(slates[1].games):
+        return []
+    return [Markup("No team plays tonight and {}.").format(weekday(slates[1].date))]
 
 
 @router.get("/players", response_class=HTMLResponse)
@@ -139,11 +158,12 @@ async def _players(request: Request, *, partial: bool) -> HTMLResponse:
     slates = await nights(
         svc.repo, svc.schedule_source, svc.clock, count=2 if two_days else 1, night=day
     )
-    # The filter needs every chosen day: an outage never narrows the list.
+    # The filter needs every chosen day: an outage never narrows the list. Two days
+    # keep the teams that play on both (plans/both-nights.md), so the intersection.
     playing = (
         None
         if any(s.state == "unavailable" for s in slates)
-        else {code for s in slates for code in s.games}
+        else set.intersection(*(set(s.games) for s in slates))
     )
     fingerprint = slate_fingerprint(slates)
     if partial and page_slate is not None and page_slate != fingerprint:
@@ -183,7 +203,7 @@ async def _players(request: Request, *, partial: bool) -> HTMLResponse:
         data=data,
         total=len(rows),
         zero_gp_hidden=zero_gp_hidden(view, query, playing=playing),
-        schedule_notes=schedule_notes(slates),
+        schedule_notes=[*schedule_notes(slates), *_no_team_plays_both(slates)],
         schedule_on=playing is not None,
         query=query,
         sort=query.sort.value,

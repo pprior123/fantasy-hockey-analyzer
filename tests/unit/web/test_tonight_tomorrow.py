@@ -1,10 +1,14 @@
 """Tonight + tomorrow (plans/tonight-tomorrow.md): the option, its filter, marks, game count
-and notes on Players and Rosters, its two concurrent cached schedule calls, and the demo."""
+and notes on Players and Rosters, its two concurrent cached schedule calls, and the demo.
+On Players the filter keeps teams that play both nights (plans/both-nights.md); Rosters
+filters nobody."""
 
 import asyncio
+import json
 import re
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from html import unescape
 
 import httpx
@@ -12,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from fha.domain.names import NHL_TEAMS
-from fha.domain.schedule import Game
+from fha.domain.schedule import Game, mark
 from fha.services import schedule as schedule_service
 from fha.services.players_table import Owner, PlayersQuery, QueryError, SortKey, select
 from fha.services.refresh import RefreshService
@@ -24,7 +28,7 @@ from fha.sources.yahoo.models import LeagueSnapshot
 from fha.storage.memory import InMemoryRepository
 from fha.web import context
 from fha.web.context import Services
-from fha.web.format import schedule_notes, weekday
+from fha.web.format import game_label, schedule_notes, weekday
 from tests.unit.services.test_schedule import DAY, GAME, NOW
 from tests.unit.web.helpers import SETTINGS, FakeClock, make_services
 from tests.unit.web.test_demo_screens import ENV
@@ -44,12 +48,21 @@ from tests.unit.web.test_screens import (
     search_form,
     show_more,
 )
-from tests.unit.web.test_tonight import GAMES, params, partial_names, row_for
+from tests.unit.web.test_tonight import _REMAINING, GAMES, PLAYING, params, partial_names, row_for
 
 TOMORROW = date(2026, 11, 28)  # DAY is a Friday
 SAT_7PM = datetime.fromisoformat("2026-11-29T00:00:00Z").timestamp()
 # Tomorrow: BOS again (a back-to-back with tonight's TBL @ BOS), NYR and DAL only tomorrow.
 TOMORROW_GAMES = (Game("NYR", "BOS", SAT_7PM, 2), Game("DAL", "CHI", None, 2))
+# A tomorrow sharing most of GAMES' teams, so the both-nights list pages (BN-P1 F2):
+# TOMORROW_GAMES, ANA and BUF only tomorrow, and TBL, EDM, LAK and SEA only tonight.
+_SHARED = sorted(set(_REMAINING) - {"NYR", "DAL", "CHI", "SEA"})
+TOMORROW_PAGED = (
+    *TOMORROW_GAMES,
+    Game("ANA", "BUF", SAT_7PM, 2),
+    *(Game(away, home, SAT_7PM, 2) for away, home in zip(_SHARED[::2], _SHARED[1::2], strict=True)),
+)
+BOTH_PAGED = PLAYING & {code for game in TOMORROW_PAGED for code in (game.away, game.home)}
 
 
 class DaySource:
@@ -181,7 +194,7 @@ def test_the_two_chips_switch_to_each_other_and_toggle_off() -> None:
 
 
 def test_links_forms_and_paging_carry_the_two_day_option_and_search_drops_it() -> None:
-    _, c = two_day_client(GAMES)
+    _, c = two_day_client(GAMES, TOMORROW_PAGED)
     page = c.get("/players?tonight=2&season=last").text
     for label in ("Name", "This season", "Last season", "Categories", "Totals", "show them"):
         link = player_link(page, label)
@@ -214,10 +227,10 @@ def test_links_forms_and_paging_carry_the_two_day_option_and_search_drops_it() -
 # The filter and the count
 
 
-def test_two_day_filter_keeps_teams_playing_tonight_or_tomorrow() -> None:
+def test_two_day_filter_keeps_teams_playing_tonight_and_tomorrow() -> None:
     _, c = two_day_client()
     tonight_teams = {"TBL", "BOS"}
-    both = tonight_teams | {"NYR", "BOS", "DAL", "CHI"}
+    both = {"BOS"}  # tonight TBL @ BOS; tomorrow NYR @ BOS, DAL @ CHI
     two = c.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
     one = c.get(f"/players?owner=all&tonight=1&{EVERY_ROW}").text
     assert names_in(two, "players") == expected_names(Owner.ALL, both)
@@ -226,9 +239,10 @@ def test_two_day_filter_keeps_teams_playing_tonight_or_tomorrow() -> None:
     only_tomorrow = team_player("NYR")
     only_tonight = team_player("TBL")
     neither = team_player("ANA")
-    assert only_tomorrow in names_in(two, "players")
+    assert team_player("BOS") in names_in(two, "players")
+    assert only_tomorrow not in names_in(two, "players")
     assert only_tomorrow not in names_in(one, "players")
-    assert only_tonight in names_in(two, "players")
+    assert only_tonight not in names_in(two, "players")
     assert only_tonight in names_in(one, "players")
     assert neither not in names_in(two, "players")
 
@@ -236,7 +250,7 @@ def test_two_day_filter_keeps_teams_playing_tonight_or_tomorrow() -> None:
 def test_two_day_zero_gp_note_follows_the_filter() -> None:
     _, c = two_day_client()
     page = c.get("/players?tonight=2&sort=name").text
-    teams = {"TBL", "BOS", "NYR", "DAL", "CHI"}
+    teams = {"BOS"}
     eligible = [
         r
         for r in select(
@@ -249,16 +263,59 @@ def test_two_day_zero_gp_note_follows_the_filter() -> None:
     assert f"{len(shown)} players ({len(eligible) - len(shown)} with 0 GP hidden" in page
 
 
-def test_off_day_tonight_with_games_tomorrow_filters_to_tomorrows_teams() -> None:
+def test_off_day_tonight_with_games_tomorrow_empties_the_list() -> None:
     _, c = two_day_client(tonight_games=())
     page = c.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
-    assert names_in(page, "players") == expected_names(Owner.ALL, {"NYR", "BOS", "DAL", "CHI"})
+    assert names_in(page, "players") == []
+    assert "No players match." in page
     assert chip_state(page)["Tonight + tomorrow"]
     text = unescape(page)
     assert "No games tonight." in text
     assert "Sat's games (times ET)" in text
     assert "Tonight's and Sat's" not in text
     assert "Tonight's games" not in text
+    assert "No team plays" not in text
+
+
+def test_games_tonight_and_an_off_day_tomorrow_empties_the_list() -> None:
+    _, c = two_day_client(tomorrow_games=())
+    page = c.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
+    assert names_in(page, "players") == []
+    assert "No players match." in page
+    assert chip_state(page)["Tonight + tomorrow"]
+    text = unescape(page)
+    assert "No games Sat." in text
+    assert "No team plays" not in text
+
+
+def test_no_team_playing_both_nights_says_so_on_players_only() -> None:
+    disjoint = (Game("NYR", "DAL", SAT_7PM, 2),)  # tonight is TBL @ BOS
+    _, c = two_day_client(tomorrow_games=disjoint)
+    page = c.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
+    assert names_in(page, "players") == []
+    assert "No players match." in page
+    assert chip_state(page)["Tonight + tomorrow"]
+    assert unescape(page).count("No team plays tonight and Sat.") == 1
+    one = c.get(f"/players?owner=all&tonight=1&{EVERY_ROW}").text
+    assert names_in(one, "players") == expected_names(Owner.ALL, {"TBL", "BOS"})
+    assert "No team plays" not in one
+    assert "No team plays" not in c.get("/rosters?tonight=2").text
+    _, shared = two_day_client()  # BOS plays both
+    assert "No team plays" not in shared.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
+
+
+def test_the_no_team_note_names_tomorrows_weekday() -> None:
+    sunday = datetime.fromisoformat("2026-11-29T16:00:00Z").timestamp()
+    svc = make_services(FakeClock(sunday))
+    svc.schedule_source = DaySource(
+        {
+            date(2026, 11, 29): (Game("TBL", "BOS", None, 2),),
+            date(2026, 11, 30): (Game("NYR", "DAL", None, 2),),
+        }
+    )
+    page = unescape(client(svc).get("/players?tonight=2").text)
+    assert "No team plays tonight and Mon." in page
+    assert "Sat" not in page
 
 
 # Mixed states
@@ -388,7 +445,7 @@ def test_the_two_days_load_concurrently(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_tomorrows_marks_follow_tonights_with_the_weekday_only_with_the_option() -> None:
-    _, c = two_day_client()
+    _, c = two_day_client((GAME, Game("LAK", "DAL", None, 2)))  # DAL plays both nights
     boston = team_player("BOS")
     two = c.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
     row = row_for(two, "players", boston)
@@ -397,9 +454,9 @@ def test_tomorrows_marks_follow_tonights_with_the_weekday_only_with_the_option()
         r'<span class="game-mark muted">Sat vs NYR 7:00p</span>',
         row,
     )
-    assert '<span class="game-mark muted">Sat @CHI</span>' in row_for(
-        two, "players", team_player("DAL")
-    )
+    dallas = row_for(two, "players", team_player("DAL"))
+    assert '<span class="game-mark muted">vs LAK</span>' in dallas
+    assert '<span class="game-mark muted">Sat @CHI</span>' in dallas
     for query in ("tonight=1", "owner=all"):
         page = c.get(f"/players?owner=all&{query}&{EVERY_ROW}").text
         assert "Sat " not in row_for(page, "players", boston)
@@ -434,11 +491,14 @@ def _paged(c: TestClient) -> tuple[str, str]:
 @pytest.mark.parametrize("change", ["label", "unavailable"])
 def test_a_change_only_in_tomorrow_reloads_the_two_day_list(change: str) -> None:
     clock = FakeClock(NOW)
-    source, c, svc = two_day_setup(GAMES, clock=clock)
+    source, c, svc = two_day_setup(GAMES, TOMORROW_PAGED, clock=clock)
     _, htmx = _paged(c)
     asyncio.run(svc.repo.delete(COLLECTION, TOMORROW.isoformat()))
-    if change == "label":
-        source.by_day[TOMORROW] = (replace(TOMORROW_GAMES[0], start_utc=SAT_7PM + 3600),)
+    if change == "label":  # the same matchups, one start time moved
+        source.by_day[TOMORROW] = (
+            replace(TOMORROW_PAGED[0], start_utc=SAT_7PM + 3600),
+            *TOMORROW_PAGED[1:],
+        )
     else:
         source.by_day[TOMORROW] = None
     response = c.get(htmx)
@@ -450,13 +510,38 @@ def test_a_change_only_in_tomorrow_reloads_the_two_day_list(change: str) -> None
 
 
 def test_an_unchanged_two_day_slate_appends_the_next_page() -> None:
-    _, c = two_day_client(GAMES)
+    _, c = two_day_client(GAMES, TOMORROW_PAGED)
     plain, htmx = _paged(c)
     slate = params(htmx)["slate"]
     assert re.fullmatch(r"[0-9a-f]{12}", slate)
     part = c.get(htmx).text
-    assert partial_names(part)
+    query = PlayersQuery.from_params({"owner": "all", "sort": "name", "tonight": "2"})
+    both = [r.name for r in select(build_view_for_test(), query, playing=BOTH_PAGED)]
+    start = int(params(htmx)["start"])
+    assert partial_names(part) == both[start : start + 100]
+    assert {"TBL", "ANA"}.isdisjoint(BOTH_PAGED)  # tonight only, tomorrow only
+    assert team_player("TBL") not in both
+    assert team_player("ANA") not in both
     assert "Sat vs NYR 7:00p" in c.get(plain).text
+
+
+def test_a_two_day_link_from_the_either_day_filter_reloads() -> None:
+    """A Show more link issued before the both-nights change carries the old two-day
+    fingerprint (labels only, no revision): it must reload, not append (BN-P1 F1)."""
+    _, c, svc = two_day_setup(GAMES, TOMORROW_PAGED)
+    _, htmx = _paged(c)
+    assert "The schedule changed." not in c.get(htmx).text
+    slates = asyncio.run(nights(svc.repo, svc.schedule_source, svc.clock, count=2, night=DAY))
+    labels = [
+        {code: game_label(mark(code, game)) for code, game in slate.games.items()}
+        for slate in slates
+    ]
+    old = sha256(json.dumps(labels, sort_keys=True).encode()).hexdigest()[:12]
+    assert old != params(htmx)["slate"]
+    response = c.get(htmx.replace(f"slate={params(htmx)['slate']}", f"slate={old}"))
+    assert response.status_code == 200
+    assert "The schedule changed." in response.text
+    assert partial_names(response.text) == []
 
 
 # The game count
@@ -467,8 +552,9 @@ def test_players_gm_column_shows_each_teams_games_only_with_the_option() -> None
     two = c.get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text
     cells = gm_cells(two, "players")
     assert cells[team_player("BOS")] == "2"
-    assert cells[team_player("NYR")] == "1"
-    assert cells[team_player("TBL")] == "1"
+    assert team_player("NYR") not in cells  # tomorrow only
+    assert team_player("TBL") not in cells  # tonight only
+    assert set(cells.values()) == {"2"}
     one = gm_cells(c.get(f"/players?owner=all&tonight=1&{EVERY_ROW}").text, "players")
     assert one[team_player("BOS")] == "1"
     assert set(one.values()) == {"1"}
@@ -499,7 +585,7 @@ def test_matchup_goalie_tables_have_no_gm_column() -> None:
 
 
 def test_colspans_follow_the_gm_column() -> None:
-    _, c = two_day_client(GAMES)
+    _, c = two_day_client(GAMES, TOMORROW_PAGED)
     empty = c.get("/players?tonight=2&min_gp=9999").text
     head = empty.split('class="data players"', 1)[1].split("</thead>", 1)[0]
     columns = len(re.findall(r"<th\b", head))
@@ -535,11 +621,16 @@ def test_the_weekday_comes_from_tomorrows_date_across_a_week_boundary() -> None:
     sunday = datetime.fromisoformat("2026-11-29T16:00:00Z").timestamp()
     svc = make_services(FakeClock(sunday))
     svc.schedule_source = DaySource(
-        {date(2026, 11, 29): (), date(2026, 11, 30): (Game("TBL", "BOS", None, 2),)}
+        {
+            date(2026, 11, 29): (Game("TBL", "NYR", None, 2),),  # TBL plays both nights
+            date(2026, 11, 30): (Game("TBL", "BOS", None, 2),),
+        }
     )
     page = unescape(client(svc).get(f"/players?owner=all&tonight=2&{EVERY_ROW}").text)
-    assert "Mon's games (times ET)" in page
-    assert '<span class="game-mark muted">Mon @BOS</span>' in page
+    assert "Tonight's and Mon's games (times ET)" in page
+    row = row_for(page, "players", team_player("TBL"))
+    assert '<span class="game-mark muted">@NYR</span>' in row
+    assert '<span class="game-mark muted">Mon @BOS</span>' in row
     assert [weekday(DAY + timedelta(days=i)) for i in range(7)] == [
         "Fri",
         "Sat",
@@ -596,6 +687,8 @@ def test_rosters_two_day_line_counts_games_and_players_outside_ir() -> None:
     two = c.get("/rosters?tonight=2").text
     assert "Tonight + tomorrow: 3 games for 2 of 3 players" in two
     cells = gm_cells(two, "roster")
+    assert tomorrow_only.player.name in cells  # Rosters filters nobody
+    assert idle.player.name in cells
     assert cells[b2b.player.name] == "2"
     assert cells[tomorrow_only.player.name] == "1"
     assert cells[idle.player.name] == "0"

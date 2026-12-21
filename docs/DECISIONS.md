@@ -3290,3 +3290,53 @@ the owner sees the permutation before consenting to automatic ones.
 - A switch without a signed preview: the first permutation must be seen.
 
 Details and the review history: `docs/plans/tab-order.md` §0, §1, §4 and §5.
+
+## 2026-12-11 — Docs-only commits are batched, not pushed (the Vercel quota)
+
+**What.** Commits that change only docs (plans, review triage, implementation
+notes, DECISIONS, SPEC) are committed locally and pushed with the branch's
+next code commit or its final push. Reviewers check out a local commit by
+its sha: the team's worktrees share one object store. The rule is in the
+team's protocol (outside this repo).
+
+**Why.** Each push creates two Vercel deployments (the app and the demo),
+and the Hobby plan allows 100 a day. On 2026-12-10, 62 pushes (35 of them
+docs-only) used the quota up, so PR #36's previews and merge waited a day.
+
+**Alternatives.** A Vercel `ignoreCommand` skipping docs-only commits: Vercel
+counts a skipped build as a full deployment ("any canceled builds initiated
+using the ignore build step will still count towards your deployment
+quotas", vercel.com/docs/project-configuration/project-settings), so it saves
+build time, not quota. Turning off previews for feature branches
+(`git.deploymentEnabled`): it would remove the previews the merge gate
+checks. A paid plan: the owner declined. The owner chose batching
+(2026-12-11).
+
+## 2026-12-21 — Players: Tonight + tomorrow means both nights
+
+**What.** On Players, the Tonight + tomorrow chip (`tonight=2`) keeps only
+players whose NHL team has a game tonight and on the next Eastern date. It
+was either day ("2026-11-27 — Tonight + tomorrow"). The owner asked for it
+(2026-12-21): "I really want the AND." This replaces the Players filter of
+that entry; the rest of it stands. Rosters is unchanged: its chips choose the
+days for the marks, the count and Gm, and filter nobody. Plan:
+`docs/plans/both-nights.md`.
+
+**Label.** It stays "Tonight + tomorrow": the owner already reads it as both
+nights, and Rosters uses the same label for the same two days.
+
+**Gm.** It stays. While the filter applies, every listed count is 2, as every
+count is 1 under Tonight; it keeps the layout steady and still shows the dash
+on the unfiltered list when a day is unavailable.
+
+**Missing or empty days.** The filter still applies only when both days'
+schedules are available, fresh or stale; otherwise the normal list, the chip
+unlit and a note naming the missing day. It never falls back to one day or to
+either day: tonight alone would list players who may not play tomorrow. An off
+day counts as available, so an off day on either date empties the list. When
+both days have games but no team plays both, a note says so ("No team plays
+tonight and Sat."), so the empty list isn't mistaken for a fault.
+
+**Alternatives.** A third chip (keep either-day, add both): not asked; the
+owner wants this chip changed. Renaming it "Both nights": clearer alone, but
+it would differ from Rosters' chip for the same two days.

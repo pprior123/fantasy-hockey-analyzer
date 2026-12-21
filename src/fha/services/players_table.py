@@ -64,7 +64,7 @@ class PlayersQuery:
     zero_gp: bool = False  # show players with 0 GP
     start: int = 0  # the first row of the page asked for
     q: str | None = None  # a name search, as typed (trimmed); see ``searching``
-    nights: int = 0  # the schedule filter: 0 off, 1 tonight, 2 tonight + tomorrow
+    nights: int = 0  # the schedule filter: 0 off, 1 tonight, 2 tonight and tomorrow (both)
 
     @classmethod
     def from_params(cls, params: Mapping[str, str]) -> PlayersQuery:

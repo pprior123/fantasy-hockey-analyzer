@@ -54,6 +54,10 @@
     <p><strong>Can't update the tab yet:</strong></p>
     <ul>{% for r in plan.refusals %}<li>{{ r }}</li>{% endfor %}</ul>
   </div>
+  {% elif not plan.edits %}
+  {% for c in plan.changes if c.action == "drop" %}
+  <p class="warn">Row {{ c.from_row }} already holds these values. To match it, unbind your tab in Admin and bind it again. That forgets every row you confirmed on it and turns off Keep my tab in order: check the matches in Admin, then Tidy again.</p>
+  {% endfor %}
   {% else %}
   <h3>Cells</h3>
   <table class="table">

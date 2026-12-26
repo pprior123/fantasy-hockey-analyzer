@@ -277,6 +277,7 @@ async def rebind(app: Setup) -> None:
     [
         ("consent", "consent_off"),
         ("rebind", "consent_off"),
+        ("confirm", "tab_changed"),
         ("flag", "arrange_off"),
         ("attempt", "earlier_unknown"),
         ("switch", "switched_off"),
@@ -289,9 +290,15 @@ async def test_a_change_mid_check_stops_the_write(
     """Between the arrange's read and its plan's check (``before_write``), or between
     that check and the send (the last callback). A withdrawal before the last check
     also bumps the write generation, which that check reads before consent (TO-R5
-    finding 2): ``generation_changed`` there."""
+    finding 2): ``generation_changed`` there. A changed row or tab binding fails the
+    rows' own check there (``tab_changed``), before consent is read; a confirm before the
+    plan is simply planned with."""
     if (change, when) == ("consent", "send"):
         code = "generation_changed"
+    if (change, when) == ("rebind", "send"):
+        code = "tab_changed"
+    if (change, when) == ("confirm", "plan"):
+        code = "refusal"
     app = await consented()
 
     async def happen() -> None:
@@ -299,6 +306,8 @@ async def test_a_change_mid_check_stops_the_write(
             await withdraw(app)
         elif change == "rebind":
             await rebind(app)
+        elif change == "confirm":  # another player at Knight's key
+            await confirm(app.repo, "Pinecone", row_key("Ada Knight", "C"), "5")
         elif change == "flag":
             monkeypatch.setattr(sheet_arrange, "ARRANGE_ENABLED", False)
         elif change == "attempt":
@@ -322,7 +331,8 @@ async def test_a_change_mid_check_stops_the_write(
     result = await run(app, DuringRead(BEFORE, BEFORE, IN_ORDER), writer)
     assert result is not None
     assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", code)
-    assert result.reason == REASONS[code]
+    if code != "refusal":
+        assert result.reason == REASONS[code]
     assert writer.writes == []
     assert set(await app.repo.all(WRITE_ATTEMPTS)) == ({"other"} if change == "attempt" else set())
 

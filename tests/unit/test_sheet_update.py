@@ -14,11 +14,13 @@ from fha.domain.sheet_update import (
     Change,
     GuardError,
     Member,
+    SalaryGap,
     TabLayout,
     TabRow,
     allowed_rows,
     guard,
     plan_update,
+    salary_gaps,
     sheet_name,
 )
 
@@ -79,6 +81,7 @@ def plan(
     tab_cap: int | None = CAP,
     layout: TabLayout = LAYOUT,
     ticked: tuple[int, ...] = (),
+    priced: tuple[str, ...] = (),
     active: int = 25,
     ir: int = 3,
 ):  # type: ignore[no-untyped-def]
@@ -94,6 +97,7 @@ def plan(
         active_slots=active,
         ir_slots=ir,
         ticked=ticked,
+        priced=priced,
     )
 
 
@@ -385,7 +389,7 @@ def test_the_guard_accepts_every_planned_edit() -> None:
 @st.composite
 def scenarios(
     draw: st.DrawFn,
-) -> tuple[tuple[TabRow, ...], TabLayout, tuple[Member, ...], tuple[int, ...]]:
+) -> tuple[tuple[TabRow, ...], TabLayout, tuple[Member, ...], tuple[int, ...], tuple[str, ...]]:
     first = draw(st.integers(2, 8))
     size = draw(st.integers(1, 10))
     last = first + size - 1
@@ -408,14 +412,15 @@ def scenarios(
                 f"N{r}",
                 "C",
                 "T",
-                draw(st.integers(0, 3)) * 1_000_000,
+                draw(st.sampled_from([0, 1_000_000, 2_000_000, 3_000_000, None])),
                 r <= last,
                 status,
                 pid if kind == "matched" else None,
             )  # type: ignore[arg-type]
         )
         if kind == "matched":
-            roster.append(Member(pid, "F", f"L{r}", f"F L{r}", "C", "T", draw(st.booleans()), 1))
+            aav = draw(st.sampled_from([None, 1, 1_000_000, 2_500_000]))
+            roster.append(Member(pid, "F", f"L{r}", f"F L{r}", "C", "T", draw(st.booleans()), aav))
         if kind == "review" and draw(st.booleans()):
             ticked.append(r)
     for i in range(draw(st.integers(0, 4))):
@@ -435,13 +440,15 @@ def scenarios(
         tuple(empty_ir),
         (ir_rows[0], ir_rows[-1]) if ir_rows else None,
     )
-    return tuple(rows), layout, tuple(roster), tuple(ticked)
+    ids = [*(m.player_id for m in roster), "nobody"]
+    priced = tuple(draw(st.lists(st.sampled_from(ids), unique=True)))
+    return tuple(rows), layout, tuple(roster), tuple(ticked), priced
 
 
 @settings(max_examples=300)
 @given(scenarios())
 def test_no_planned_edit_ever_leaves_the_allowed_cells(scenario) -> None:  # type: ignore[no-untyped-def]
-    rows, layout, roster, ticked = scenario
+    rows, layout, roster, ticked, priced = scenario
     payroll = sum(r.salary or 0 for r in rows if r.counted)
     p = plan_update(
         rows,
@@ -453,6 +460,7 @@ def test_no_planned_edit_ever_leaves_the_allowed_cells(scenario) -> None:  # typ
         active_slots=99,
         ir_slots=99,
         ticked=ticked,
+        priced=priced,
     )
     guard(p.edits, rows, layout)
     allowed = allowed_rows(rows, layout)
@@ -465,6 +473,19 @@ def test_no_planned_edit_ever_leaves_the_allowed_cells(scenario) -> None:  # typ
         names = {r.row: r.name for r in rows}
         names.update({e.row: e.new for e in p.edits if e.column == "C"})  # type: ignore[misc]
         assert sum(1 for n in names.values() if n) == len(roster)
+        # A priced gap ends at the known cap hit wherever the row went; no other salary moves.
+        salaries = {r.row: r.salary for r in rows}
+        salaries.update({e.row: e.new for e in p.edits if e.column == "F"})  # type: ignore[misc]
+        at = {r.player_id: r.row for r in rows}
+        at |= {r.player_id: c.to_row for r in rows for c in p.changes if c.from_row == r.row}
+        known = {m.player_id: m.aav for m in roster}
+        gaps = {g.player_id for g in salary_gaps(rows, layout, roster)}
+        for r in rows:
+            if r.status == "matched":
+                fixed = r.player_id in gaps and r.player_id in priced
+                assert salaries[at[r.player_id]] == (known[r.player_id] if fixed else r.salary)
+        counted = sum(v or 0 for n, v in salaries.items() if n <= layout.last_row)
+        assert p.payroll_after == counted
 
 
 # ---------------------------------------------------------------- exact messages and boundaries
@@ -475,8 +496,20 @@ def test_an_unticked_review_row_is_neither_dropped_nor_written() -> None:
     p = plan(rows, ROSTER[:3] + ROSTER[4:])
     assert p.changes == ()
     assert p.refusals == (
-        "row 10 (Di) awaits match review: confirm it in Admin, or tick “drop this row”",
+        "row 10 (Di) awaits match review: tick “drop this row”, or confirm it in Admin",
     )
+
+
+def test_a_left_rows_refusal_asks_for_the_tick_only() -> None:
+    di = replace(ROWS[3], status="review", player_id=None, left=True)
+    rows = (*ROWS[:3], di, ROWS[4])
+    p = plan(rows, ROSTER[:3] + ROSTER[4:])
+    assert (p.changes, p.edits) == ((), ())
+    assert p.refusals == (
+        "row 10 (Di) may be another player's: tick “drop this row” to add the new player at "
+        "the known cap hit",
+    )
+    assert [c.action for c in plan(rows, ROSTER[:3] + ROSTER[4:], ticked={10}).changes] == ["drop"]
 
 
 def test_a_stale_player_id_on_an_unmatched_row_is_not_a_match() -> None:
@@ -696,3 +729,224 @@ def test_a_named_ir_row_outside_the_ir_block_is_never_named(stray: TabRow) -> No
     shown = repr((p.changes, p.refusals))
     assert "gm@example.com" not in shown
     assert "row 20 is labelled IR outside the IR rows" in shown
+
+
+# ---------------------------------------------------------------- salary gaps and priced rows
+
+
+# The plain roster at the salaries the sheet holds: no gaps.
+KNOWN = (
+    *(member(p, aav=1_000_000) for p in ("ann", "bo", "cy", "di")),
+    member("ike", in_ir=True, aav=3_000_000),
+)
+
+
+def known(pid: str, aav: int | None, *, in_ir: bool = False) -> tuple[Member, ...]:
+    """``KNOWN`` with one player's cap hit (and slot) changed."""
+    return tuple(member(pid, aav=aav, in_ir=in_ir) if m.player_id == pid else m for m in KNOWN)
+
+
+def with_row(n: int, **kw: object) -> tuple[TabRow, ...]:
+    return tuple(replace(r, **kw) if r.row == n else r for r in ROWS)  # type: ignore[arg-type]
+
+
+def test_a_salary_that_differs_from_the_known_cap_hit_is_a_gap() -> None:
+    assert salary_gaps(ROWS, LAYOUT, KNOWN) == ()
+    assert salary_gaps(ROWS, LAYOUT, known("bo", 980_000)) == (
+        SalaryGap(8, "bo", "Bo", 1_000_000, 980_000),
+    )
+    # The IR block's rows too.
+    assert salary_gaps(ROWS, LAYOUT, known("ike", 1, in_ir=True)) == (
+        SalaryGap(14, "ike", "Ike", 3_000_000, 1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("aav", "gap"),
+    [(999_998, True), (999_999, False), (1_000_001, False), (1_000_002, True), (0, True)],
+)
+def test_a_dollar_apart_is_rounding_not_a_gap(aav: int, gap: bool) -> None:
+    assert bool(salary_gaps(ROWS, LAYOUT, known("bo", aav))) is gap
+
+
+def test_a_missing_salary_is_a_gap_when_the_cap_hit_is_known() -> None:
+    rows = with_row(8, salary=None)
+    assert salary_gaps(rows, LAYOUT, KNOWN) == (SalaryGap(8, "bo", "Bo", None, 1_000_000),)
+    assert salary_gaps(rows, LAYOUT, known("bo", None)) == ()
+
+
+def test_only_matched_rows_of_the_players_part_have_gaps() -> None:
+    far = known("bo", 5)
+    for status in ("unmatched", "review"):  # a stale player ID on the row counts for nothing
+        assert salary_gaps(with_row(8, status=status), LAYOUT, far) == ()
+    assert salary_gaps(ROWS, LAYOUT, tuple(m for m in far if m.player_id != "bo")) == ()
+    # A row outside the IR block may be a contact line: never named.
+    stray = row(20, "gm@example.com", player_id="ike", salary=1)
+    assert salary_gaps((*ROWS, stray), LAYOUT, KNOWN) == ()
+
+
+def test_gaps_come_in_the_order_of_the_rows() -> None:
+    roster = tuple(replace(m, aav=5) for m in reversed(KNOWN))
+    assert [g.row for g in salary_gaps(ROWS, LAYOUT, roster)] == [7, 8, 9, 10, 14]
+
+
+def test_a_priced_row_gets_the_known_cap_hit_and_nothing_else_changes() -> None:
+    p = plan(ROWS, known("bo", 980_000), priced=("bo",))
+    assert p.ok
+    assert p.changes == (Change("salary", "Bo", 8, 8),)
+    assert p.edits == (CellEdit(8, "F", 1_000_000, 980_000),)
+    assert p.payroll_after == 3_980_000
+    assert not p.up_to_date
+    assert p.added == ()
+
+
+def test_a_second_gap_is_left_alone() -> None:
+    roster = tuple(replace(m, aav=5) for m in KNOWN)
+    p = plan(ROWS, roster, priced=("cy",))
+    assert p.edits == (CellEdit(9, "F", 1_000_000, 5),)
+    assert p.changes == (Change("salary", "Cy", 9, 9),)
+    assert plan(ROWS, roster).up_to_date  # not asked for: nothing changes
+
+
+def test_a_priced_blank_or_text_salary_is_filled() -> None:
+    p = plan(with_row(8, salary=None), KNOWN, priced=("bo",))
+    assert p.edits == (CellEdit(8, "F", None, 1_000_000),)
+    assert (p.payroll, p.payroll_after) == (3_000_000, 4_000_000)
+
+
+def test_a_priced_ir_row_is_not_in_the_payroll() -> None:
+    p = plan(ROWS, known("ike", 9_000_000, in_ir=True), priced=("ike",))
+    assert p.edits == (CellEdit(14, "F", 3_000_000, 9_000_000),)
+    assert p.payroll_after == p.payroll == 4_000_000
+
+
+def test_a_priced_move_to_ir_writes_the_known_cap_hit_in_the_ir_row() -> None:
+    roster = known("ann", 980_000, in_ir=True)
+    p = plan(ROWS, roster, priced=("ann",))
+    assert p.ok
+    assert p.changes == (Change("to_ir", "Ann", 7, 15), Change("salary", "Ann", 7, 15))
+    after = cells(p.edits)
+    assert (after["C15"], after["E15"], after["F15"], after["F7"]) == ("Ann", "TOR", 980_000, None)
+    assert p.payroll_after == 3_000_000  # the old amount leaves; the new one isn't counted
+    # Unpriced, the move copies the sheet's salary.
+    p = plan(ROWS, roster)
+    assert p.changes == (Change("to_ir", "Ann", 7, 15),)
+    assert cells(p.edits)["F15"] == 1_000_000
+
+
+def test_a_priced_move_back_from_ir_counts_the_known_cap_hit() -> None:
+    roster = known("ike", 980_000)
+    p = plan(ROWS, roster, priced=("ike",))
+    assert p.changes == (Change("back", "Ike", 14, 11), Change("salary", "Ike", 14, 11))
+    assert cells(p.edits)["F11"] == 980_000
+    assert cells(p.edits)["F14"] is None
+    assert p.payroll_after == 4_980_000
+    p = plan(ROWS, roster)
+    assert p.changes == (Change("back", "Ike", 14, 11),)
+    assert p.payroll_after == 7_000_000
+
+
+@pytest.mark.parametrize(("n", "pid", "in_ir"), [(7, "ann", True), (14, "ike", False)])
+def test_a_row_with_no_salary_number_moves_only_when_priced(n: int, pid: str, in_ir: bool) -> None:
+    rows = with_row(n, salary=None)
+    name = pid.title()
+    unmovable = f"row {n} ({name}) has no salary number: fix it by hand first"
+    p = plan(rows, known(pid, 980_000, in_ir=in_ir), priced=(pid,))
+    target = 15 if in_ir else 11
+    assert p.ok, p.refusals
+    assert cells(p.edits)[f"F{target}"] == 980_000
+    assert CellEdit(n, "F", None, None) in p.edits  # the old cell may hold text
+    assert plan(rows, known(pid, 980_000, in_ir=in_ir)).refusals == (unmovable,)
+    # No known cap hit, so no gap: the tick is ignored.
+    assert plan(rows, known(pid, None, in_ir=in_ir), priced=(pid,)).refusals == (unmovable,)
+
+
+def test_a_priced_swap_with_every_ir_row_full() -> None:
+    roster = (*known("ann", 980_000, in_ir=True)[:4], member("ike", aav=2_500_000))
+    p = plan(ROWS, roster, layout=replace(LAYOUT, empty_ir_rows=()), priced=("ike", "ann"))
+    assert p.changes == (
+        Change("to_ir", "Ann", 7, 14),
+        Change("salary", "Ann", 7, 14),
+        Change("back", "Ike", 14, 7),
+        Change("salary", "Ike", 14, 7),
+    )
+    assert cells(p.edits) == {"C7": "Ike", "F7": 2_500_000, "C14": "Ann", "F14": 980_000}
+    assert p.payroll_after == 3_000_000 + 2_500_000
+
+
+def test_a_salary_change_with_no_move_comes_after_the_moves_and_before_the_adds() -> None:
+    rows = with_row(10, status="unmatched", player_id=None)
+    roster = (
+        member("ann", in_ir=True, aav=1_000_000),
+        member("bo", aav=5),
+        *KNOWN[2:3],
+        KNOWN[4],
+        member("ed"),
+    )
+    p = plan(rows, roster, priced=("bo",))
+    assert p.changes == (
+        Change("drop", "Di", 10, None),
+        Change("to_ir", "Ann", 7, 15),
+        Change("salary", "Bo", 8, 8),
+        Change("add", "Last, Ed", None, 7),
+    )
+
+
+def test_a_priced_move_with_no_free_row_is_refused() -> None:
+    layout = replace(LAYOUT, empty_ir_rows=())
+    p = plan(ROWS, known("ann", 5, in_ir=True), layout=layout, priced=("ann",))
+    assert p.changes == (Change("to_ir", "Ann", 7, None), Change("salary", "Ann", 7, None))
+    assert p.refusals == (
+        "no free IR row below the PAYROLL range for Ann Last: add one to the tab by hand",
+    )
+
+
+def test_a_formula_refuses_a_priced_row() -> None:
+    rows = with_row(8, has_formula=True)
+    p = plan(rows, known("bo", 5), priced=("bo",))
+    assert p.refusals == ("row 8 (Bo) holds a formula: change it by hand",)
+    assert p.edits == ()
+    assert plan(rows, known("bo", 5)).up_to_date  # not asked for: as before
+    # A move refuses a formula, priced or not, with or without a number.
+    for salary in (1_000_000, None):
+        rows = with_row(7, has_formula=True, salary=salary)
+        for priced in ((), ("ann",)):
+            p = plan(rows, known("ann", 5, in_ir=True), priced=priced)
+            assert p.refusals == ("row 7 (Ann) holds a formula: move it by hand",)
+
+
+def test_a_priced_row_must_fit_the_cap() -> None:
+    assert plan(ROWS, known("bo", 7_000_000), priced=("bo",)).ok  # exactly at the cap
+    p = plan(ROWS, known("bo", 7_000_002), priced=("bo",))
+    assert p.refusals == ("over the cap by $2 after these changes: fix the Yahoo roster first",)
+    assert p.edits == ()
+
+
+@pytest.mark.parametrize("pid", ["bo", "nobody", "ed", "di"])
+def test_a_priced_player_with_no_gap_is_ignored(pid: str) -> None:
+    # Bo's salary is right, "nobody" is unknown, Ed has no row, Di's row isn't his.
+    rows = with_row(10, status="unmatched")
+    roster = (*KNOWN[:3], KNOWN[4], member("di", aav=5), member("ed"))
+    assert plan(rows, roster, priced=(pid,)) == plan(rows, roster)
+
+
+def test_the_guard_accepts_priced_edits() -> None:
+    p = plan(ROWS, known("ann", 5, in_ir=True), priced=("ann",))
+    assert p.edits
+    guard(p.edits, ROWS, LAYOUT)  # no error
+
+
+def test_a_skipped_row_does_not_hide_the_gaps_below_it() -> None:
+    roster = known("cy", 5)
+    gap = SalaryGap(9, "cy", "Cy", 1_000_000, 5)
+    rows = with_row(8, status="unmatched", player_id=None)
+    assert salary_gaps(rows, LAYOUT, roster) == (gap,)
+    stray = row(20, "gm@example.com", player_id="ike", salary=1)
+    assert salary_gaps((stray, *ROWS), LAYOUT, roster) == (gap,)
+
+
+def test_a_row_priced_at_zero_still_counts_as_a_player() -> None:
+    p = plan(ROWS, known("bo", 0), priced=("bo",), active=3)
+    assert p.refusals == (
+        "the tab would list 4 players outside IR, more than the league's 3: check the Yahoo roster",
+    )

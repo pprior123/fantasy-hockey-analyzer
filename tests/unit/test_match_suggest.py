@@ -1,6 +1,7 @@
 """Match suggestions: the roster ranker and the stale-row hint (plan smarter-match §0.3-0.4)."""
 
 import random
+from dataclasses import replace
 
 import pytest
 from hypothesis import given
@@ -463,6 +464,34 @@ def test_a_known_team_picks_the_one_on_that_team() -> None:
 def test_a_blank_or_unknown_row_team_counts_every_name_hit(team: str | None) -> None:
     bob = out("7", "Bob Smith", "BOS")
     assert stale_hint(Query("Bob Smith", team), [bob], 0.0) == bob
+
+
+@pytest.mark.parametrize("nhl", ["BOS", None], ids=["another team", "no team"])
+def test_any_team_lets_a_name_nobody_on_the_rows_team_has_be_the_hint(nhl: str | None) -> None:
+    bob = out("7", "Bob Smith", nhl)
+    others = [out("8", "Al Jones", "TOR"), bob, replace(bob, owner=None)]  # listed twice: one hit
+    assert stale_hint(Query("Bob Smith", "TOR"), others, 0.0, any_team=True) == bob
+    assert stale_hint(Query("Bob Smith", "TOR"), others, 0.0) is None
+
+
+def test_any_team_still_prefers_the_one_on_the_rows_team() -> None:
+    tor = out("8", "Bob Smith", "TOR")
+    hits = [out("7", "Bob Smith", "BOS"), tor, out("9", "Bob Smith", "NYR")]
+    assert stale_hint(Query("Bob Smith", "TOR"), hits, 0.0, any_team=True) == tor
+
+
+@pytest.mark.parametrize(
+    "teams", [("BOS", "NYR"), ("TOR", "TOR"), ("TOR", "TOR", "BOS")], ids="-".join
+)
+def test_any_team_gives_no_hint_when_several_fit_equally(teams: tuple[str, ...]) -> None:
+    hits = [out(str(i), "Bob Smith", nhl) for i, nhl in enumerate(teams)]
+    assert stale_hint(Query("Bob Smith", "TOR"), hits, 0.0, any_team=True) is None
+
+
+def test_any_team_keeps_the_gate_and_the_exact_name() -> None:
+    bob = out("7", "Bob Smith", "BOS")
+    assert stale_hint(Query("Bob Smith", "TOR"), [bob], HINT_GATE, any_team=True) is None
+    assert stale_hint(Query("Bob Smyth", "TOR"), [bob], 0.0, any_team=True) is None
 
 
 def test_the_gate_hides_the_hint_at_a_roster_name_of_90() -> None:

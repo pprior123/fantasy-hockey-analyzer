@@ -12,6 +12,7 @@ from fha.services.league_sheet import (
     load_bindings,
 )
 from fha.services.sheet_update import GENERATION
+from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import Repository
 
@@ -54,9 +55,24 @@ async def current_binding(repo: Repository, tab: str) -> TabBinding | None:
 
 
 async def confirm(repo: Repository, tab: str, key: str, player_id: str) -> None:
-    """``confirm_row`` under the tab's binding as stored now (a validated report's,
-    in the app)."""
-    await confirm_row(repo, tab, key, player_id, await current_binding(repo, tab))
+    """``confirm_row`` under the tab's binding and row entry as stored now (a validated
+    report's, in the app)."""
+    bound = await load_bindings(repo)
+    seen = bound.rows.get(tab, {}).get(key)
+    await confirm_row(repo, tab, key, player_id, bound.binding(tab), seen)
+
+
+class BeforeLastCheck(FakeLeagueSheetWriter):
+    """Runs ``hook`` when the write is handed over: after the caller's ``before_write``,
+    before the last check ahead of sending."""
+
+    def __init__(self, hook: Callable[[], Awaitable[None]]) -> None:
+        super().__init__()
+        self.hook = hook
+
+    async def write(self, tab: Any, edits: Any, **kwargs: Any) -> None:
+        await self.hook()
+        await super().write(tab, edits, **kwargs)
 
 
 class AfterClaim(InMemoryRepository):

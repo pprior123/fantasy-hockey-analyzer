@@ -5,6 +5,8 @@ compare-and-set, and the lost answer."""
 from dataclasses import replace
 from typing import Any
 
+import pytest
+
 from fha.domain.matcher import NO_ALIASES, Aliases
 from fha.domain.sheet_arrange import Binding, Rebind
 from fha.services import sheet_arrange
@@ -25,7 +27,13 @@ from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryConflictError, RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import confirm, current_binding, put_rows, stored_rows
+from tests.unit.services.repos import (
+    BeforeLastCheck,
+    confirm,
+    current_binding,
+    put_rows,
+    stored_rows,
+)
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO, Interleaved
 from tests.unit.services.test_sheet_arrange_service import LOST, SYNCED, attempt
 from tests.unit.services.test_sheet_update_service import (
@@ -326,6 +334,62 @@ async def test_a_source_confirmed_for_the_same_player_meanwhile_carries_confirme
     bound = await pinecone(repo)
     assert OLD_KEY not in bound
     assert bound[NEW_KEY] == {"player_id": "2", "how": "confirmed"}
+
+
+@pytest.mark.parametrize("key", [OLD_KEY, NEW_KEY], ids=["source", "destination"])
+@pytest.mark.parametrize("player_id", ["2", "1"], ids=["the same player", "another"])
+async def test_the_last_check_judges_a_confirm_by_the_rebinds_own_rule(
+    key: str, player_id: str
+) -> None:
+    repo = await planned_repo()
+    writer = BeforeLastCheck(lambda: confirm(repo, "Pinecone", key, player_id))
+    result, _, _ = await arrange(
+        live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, writer=writer
+    )
+    confirmed = {"player_id": player_id, "how": "confirmed"}
+    bound = await pinecone(repo)
+    if player_id == "2":
+        assert (result.kind, result.code) == ("written", None), result.message
+        assert OLD_KEY not in bound
+        assert bound[NEW_KEY] == confirmed
+    else:
+        assert (result.kind, result.code) == ("refused", "tab_changed")
+        assert writer.writes == []
+        assert bound[key] == confirmed
+
+
+async def test_a_tab_rebound_before_the_last_check_sends_nothing() -> None:
+    repo = await planned_repo()
+    before = await pinecone(repo)
+
+    async def rebind() -> None:  # to the same team, with the same rows: only tab_rev differs
+        await bind_tab(repo, "Pinecone", None)
+        await bind_tab(repo, "Pinecone", ONE.team_key)
+        await tab_reports(repo, live(SYNCED, TAB_TWO), (await snapshot()).teams, NO_ALIASES)
+        assert await pinecone(repo) == before
+
+    writer = BeforeLastCheck(rebind)
+    result, _, _ = await arrange(live(SYNCED, TAB_TWO), repo=repo, writer=writer)
+    assert (result.kind, result.code) == ("refused", "tab_changed")
+    assert writer.writes == []
+
+
+async def test_storage_failing_in_the_last_check_sends_nothing(monkeypatch: Any) -> None:
+    repo = await planned_repo()
+    real = repo.get
+
+    async def get(collection: str, doc_id: str) -> Any:
+        if doc_id == TAB_BINDINGS:
+            raise RepositoryError("project fha-prod refused", detail="HTTP 503")
+        return await real(collection, doc_id)
+
+    async def fail() -> None:
+        monkeypatch.setattr(repo, "get", get)
+
+    writer = BeforeLastCheck(fail)
+    result, _, _ = await arrange(live(SYNCED, TAB_TWO), repo=repo, writer=writer)
+    assert (result.kind, result.code) == ("unreadable", "storage_failed")
+    assert writer.writes == []
 
 
 async def test_a_destination_confirmed_for_the_same_player_keeps_confirmed() -> None:

@@ -93,11 +93,19 @@ class SheetUpdate:
 
 
 async def prepare_update(
-    repo: Repository, snapshot: LeagueSnapshot, sheet: ParsedSheet, ticked: Collection[int] = ()
+    repo: Repository,
+    snapshot: LeagueSnapshot,
+    sheet: ParsedSheet,
+    ticked: Collection[int] = (),
+    *,
+    save_disputes: bool = False,
 ) -> SheetUpdate:
     """The plan for the owner's tab from this sheet (new automatic matches persist,
-    as on every screen)."""
-    reports = await tab_reports(repo, sheet, snapshot.teams, await load_aliases(repo))
+    as on every screen). ``save_disputes``: only when ``snapshot``'s roster and ``sheet``
+    were both just read (``tab_reports``)."""
+    reports = await tab_reports(
+        repo, sheet, snapshot.teams, await load_aliases(repo), save_disputes=save_disputes
+    )
     free_agents = await load_free_agent_salaries(repo)
     return build_update(snapshot, sheet, reports, free_agents.aav, ticked)
 
@@ -178,13 +186,14 @@ def build_update(
 
 
 def digest(tab: ParsedTab, rows: Sequence[TabRow], plan: UpdatePlan, ticked: Sequence[int]) -> str:
-    """A SHA-256 of what the owner sees: the tab's state, the edits and the ticks."""
+    """A SHA-256 of what the owner sees: the tab's state, the edits and the ticks. A row's
+    ``left`` shows only in the refusals, which are included."""
     state = {
         "tab": tab.name,
         "sheet_id": tab.sheet_id,
         "payroll": tab.payroll,
         "cap": plan.cap,
-        "rows": [asdict(r) for r in rows],
+        "rows": [{k: v for k, v in asdict(r).items() if k != "left"} for r in rows],
         "edits": [asdict(e) for e in plan.edits],
         "refusals": list(plan.refusals),
         "ticked": list(ticked),
@@ -219,7 +228,7 @@ def _row(match: RowMatch) -> TabRow:
         if match.player_id is not None
         else ("review" if status in (Status.REVIEW, Status.AMBIGUOUS) else "unmatched")
     )
-    return _tab_row(match.row, kind, match.player_id)
+    return replace(_tab_row(match.row, kind, match.player_id), left=match.left)
 
 
 def _tab_row(r: SheetRow, kind: RowStatus, player_id: str | None) -> TabRow:
@@ -276,8 +285,16 @@ BLOCKED = {
     "generation_changed": "the tab changed since it was read",
 }
 # A last-check code that means the write was refused, not that it failed: the
-# saved generation or the switch, and for an automatic arrange the flag and consent.
-REFUSED_BEFORE_POST = ("superseded", "switched_off", "arrange_off", "consent_off")
+# saved generation or the switch, for an automatic arrange the flag and consent, and a
+# row's entry changed under an arrange or an automatic update's drop.
+REFUSED_BEFORE_POST = (
+    "superseded",
+    "switched_off",
+    "arrange_off",
+    "consent_off",
+    "tab_changed",
+    "unidentified_drop",
+)
 # The write generation (plan tab-order §0.9): {"gen", "owner", "deadline"}. Every
 # journaled write reads ``gen`` (G0) just before the fresh sheet read it plans from,
 # claims it when recording its attempt, and releases it after sending; so a plan is
@@ -494,7 +511,7 @@ async def write_update(
             "unreadable", "Nothing was written: the sheet couldn't be stored.", "sheet_unreadable"
         )
     try:
-        update = await prepare_update(repo, snapshot, sheet, ticked)
+        update = await prepare_update(repo, snapshot, sheet, ticked, save_disputes=True)
     except RepositoryError:
         return _storage_failed()
     plan, tab = update.plan, update.tab

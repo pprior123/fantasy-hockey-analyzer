@@ -33,7 +33,7 @@ from __future__ import annotations
 import copy
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from fha.domain.matcher import Aliases, MatchResult, Query, Scope, Scored, Status, match
@@ -67,6 +67,10 @@ MIN_OVERLAP = 0.5  # share of a tab's rows that must match a roster to suggest i
 log = logging.getLogger(__name__)
 
 BINDING_CHANGED = "the tab's binding changed: check it again"
+ENTRY_CHANGED = "the row's match changed: check it again"
+# The entry of a disputed row (``RowMatch.disputed``): it names nobody, so the row stays
+# left whoever joins the roster, and it proves no drop (plan stale-row-salary §2.1).
+DISPUTED = {"player_id": "", "how": "disputed"}
 
 
 class LeagueSheetServiceError(ValueError):
@@ -325,6 +329,12 @@ class RowMatch:
     player_id: str | None  # the bound roster player, or None
     how: str | None  # "auto:<step>", "confirmed"; None if unbound
     result: MatchResult | None  # the cascade's answer when the row isn't bound
+    # The row's stored entry as read; None: it had none.
+    stored: Mapping[str, Any] | None = field(default=None, compare=False)
+    # The stored entry names a player who isn't on the tab's roster now (or nobody).
+    left: bool = False
+    # A left row of the owner's tab that the cascade gives to someone on the roster.
+    disputed: bool = False
 
 
 @dataclass(frozen=True)
@@ -343,6 +353,7 @@ class TabReport:
     # Missing players in an IR / IR+ slot: still to be listed, but not counted (owner).
     in_ir_slot: frozenset[str] = frozenset()
     tab_rev: int = 0  # the tab's tab_rev in the bindings read the rows were matched with
+    is_mine: bool = False  # the owner's tab: a left row there is never matched
 
     @property
     def binding(self) -> TabBinding | None:
@@ -390,6 +401,12 @@ def match_tab(
 
     An unbound tab, or an unrecognized one, reports no row discrepancies: there is
     nothing yet to compare (its status is the report).
+
+    A **left** row's stored entry names a player who isn't on the roster now (plan
+    stale-row-salary §2.1). On another tab the cascade re-matches it by name. On the
+    owner's tab it is never matched, since the salary is the old player's: a row the
+    cascade gives to someone, or offers candidates for, is **disputed** (REVIEW with
+    those candidates, taking no player); any other stays unmatched, a drop.
     """
     unknown = tuple(sorted({r.team for r in tab.rows if r.team and canonical_team(r.team) is None}))
     if team is None or tab.status != "ok":
@@ -405,15 +422,21 @@ def match_tab(
     for row in tab.rows:
         key = _key(row)
         bound = bound_rows.get(key)
-        if bound is not None and bound["player_id"] in roster:
-            matches.append(RowMatch(row, key, bound["player_id"], bound["how"], None))
+        if bound is not None and bound["player_id"] and bound["player_id"] in roster:
+            matches.append(RowMatch(row, key, bound["player_id"], bound["how"], None, bound))
         else:
+            left = bound is not None
             result = match(_query(row), pool, aliases=aliases, scope=Scope.ROSTER)
-            if result.status is Status.MATCHED and result.player is not None:
+            if left and team.is_mine:
+                disputed = result.status is not Status.UNMATCHED
+                if disputed:
+                    result = _disputed(result)
+                matches.append(RowMatch(row, key, None, None, result, bound, left, disputed))
+            elif result.status is Status.MATCHED and result.player is not None:
                 how = auto_how(result)
-                matches.append(RowMatch(row, key, result.player.player_id, how, None))
+                matches.append(RowMatch(row, key, result.player.player_id, how, None, bound, left))
             else:
-                matches.append(RowMatch(row, key, None, None, result))
+                matches.append(RowMatch(row, key, None, None, result, bound, left))
         pid = matches[-1].player_id
         if pid is not None:
             taken[pid] = taken.get(pid, 0) + 1
@@ -421,7 +444,7 @@ def match_tab(
     matches = [
         m
         if m.player_id is None or taken[m.player_id] == 1
-        else RowMatch(m.row, m.key, None, None, _contested(roster[m.player_id]))
+        else replace(m, player_id=None, how=None, result=_contested(roster[m.player_id]))
         for m in matches
     ]
     matched_ids = {m.player_id for m in matches if m.player_id is not None}
@@ -440,7 +463,14 @@ def match_tab(
         sheet_cap=sheet_cap,
         unknown_teams=unknown,
         in_ir_slot=frozenset(p.player_id for p in missing if p.player_id in ir),
+        is_mine=team.is_mine,
     )
+
+
+def _disputed(result: MatchResult) -> MatchResult:
+    """The cascade's answer for a left row, as candidates only."""
+    found = (Scored(result.player, 100.0),) if result.player is not None else result.candidates
+    return MatchResult(Status.REVIEW, candidates=found)
 
 
 def _contested(player: Player) -> MatchResult:
@@ -449,7 +479,12 @@ def _contested(player: Player) -> MatchResult:
 
 
 async def tab_reports(
-    repo: Repository, sheet: ParsedSheet, teams: Sequence[Team], aliases: Aliases
+    repo: Repository,
+    sheet: ParsedSheet,
+    teams: Sequence[Team],
+    aliases: Aliases,
+    *,
+    save_disputes: bool = False,
 ) -> list[TabReport]:
     """Every tab's report; new automatic row matches are persisted (bind once).
 
@@ -462,7 +497,13 @@ async def tab_reports(
     at another key of that tab, so a page matching an old stored sheet can't
     restore a key the arranger moved. When such a save is suppressed and the
     row's key holds another player, that entry is deleted in the same update: it
-    no longer names the row's player, so it must not prove a drop later."""
+    no longer names the row's player, so it must not prove a drop later.
+
+    A disputed row's entry (the owner's tab) becomes ``DISPUTED``, which names nobody,
+    under the same conditions. That save has no "bound elsewhere" test: several rows
+    of a tab may be disputed. Only with ``save_disputes``, for a caller that has just read
+    both the roster and the sheet: a page's cached roster can be older than a row the app
+    has just added. Without it the report still says disputed and nothing is saved."""
     snapshot = await load_bindings(repo)
     reports = match_reports(
         sheet, teams, aliases, snapshot.tabs, snapshot.rows, tab_revs=snapshot.tab_rev
@@ -475,7 +516,10 @@ async def tab_reports(
         bound_at[report.tab.name] = report.binding
         for m in report.rows:
             seen = bound.get(m.key)
-            if m.player_id is not None and (seen or {}).get("player_id") != m.player_id:
+            if m.disputed:
+                if save_disputes and seen != DISPUTED:
+                    new[(report.tab.name, m.key)] = (seen, dict(DISPUTED))
+            elif m.player_id is not None and (seen or {}).get("player_id") != m.player_id:
                 new[(report.tab.name, m.key)] = (seen, {"player_id": m.player_id, "how": m.how})
 
     def save(doc: dict[str, Any], rows: dict[str, Any]) -> dict[str, Any] | None:
@@ -484,6 +528,10 @@ async def tab_reports(
         for (tab, key), (seen, entry) in new.items():
             current = rows.get(tab, {})
             if not holds(doc, tab, bound_at[tab]) or current.get(key) != seen:
+                continue
+            if entry == DISPUTED:
+                rows[tab] = {**current, key: entry}
+                changed = True
                 continue
             elsewhere = any(
                 k != key and e["player_id"] == entry["player_id"] for k, e in current.items()
@@ -551,17 +599,26 @@ def match_reports(
 
 
 async def confirm_row(
-    repo: Repository, tab: str, key: str, player_id: str, binding: TabBinding | None
+    repo: Repository,
+    tab: str,
+    key: str,
+    player_id: str,
+    binding: TabBinding | None,
+    seen: Mapping[str, Any] | None,
 ) -> None:
     """The owner binds a sheet row to a roster player (match review). ``binding`` is
     the one the owner's report was validated under, never a fresh read: if the tab
-    is no longer bound to it, nothing is written (``LeagueSheetServiceError``)."""
+    is no longer bound to it, nothing is written (``LeagueSheetServiceError``). Nor is
+    it when the row's stored entry is no longer ``seen``, the one that report was made
+    with (``RowMatch.stored``; None: it had none)."""
     if binding is None:
         raise LeagueSheetServiceError(f"tab {tab!r} isn't bound to a team yet")
 
     def confirm(doc: dict[str, Any], rows: dict[str, Any]) -> dict[str, Any]:
         if not holds(doc, tab, binding):
             raise LeagueSheetServiceError(BINDING_CHANGED)
+        if rows.get(tab, {}).get(key) != seen:
+            raise LeagueSheetServiceError(ENTRY_CHANGED)
         rows[tab] = {**rows.get(tab, {}), key: {"player_id": player_id, "how": "confirmed"}}
         return {**doc, ROWS: rows}
 
@@ -597,6 +654,62 @@ async def bind_written_rows(
 
 
 BindingsChange = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class _Move:
+    rebind: Rebind
+    his: bool  # the source key's entry now names the player
+    how: str | None  # what the new key stores
+
+
+def _check_rebinds(
+    bound: Mapping[str, Mapping[str, Any]],
+    rebinds: Sequence[Rebind],
+    seen: Mapping[str, Binding],
+    hows: Mapping[str, str | None],
+    finals: Mapping[str, str],
+) -> tuple[list[_Move], list[str]]:
+    """The rebinds against the tab's current entries (pure): the moves to make, and the
+    keys that conflict (``move_row_bindings``' rule, which the arrange's last check
+    before sending shares)."""
+    conflicts: list[str] = []
+    moves: list[_Move] = []
+    for r in rebinds:
+        now = _binding(bound.get(r.old_key))
+        dest = bound.get(r.new_key)
+        confirmed = now == Binding(r.player_id, "confirmed")
+        if now != seen.get(r.old_key) and not confirmed:
+            conflicts.append(r.old_key)
+        if dest is not None and dest["player_id"] != r.player_id:
+            conflicts.append(r.new_key)
+        how = "confirmed" if confirmed else (r.how or hows.get(r.player_id))
+        moves.append(_Move(r, now is not None and now.player_id == r.player_id, how))
+    stores = {m.rebind.new_key: Binding(m.rebind.player_id, m.how) for m in moves}
+    for key, player_id in finals.items():
+        now = _binding(bound.get(key))
+        allowed = [seen.get(key), Binding(player_id, "confirmed")]
+        allowed += [stores[key]] if key in stores else []
+        if now not in allowed:
+            conflicts.append(key)
+    return moves, conflicts
+
+
+async def rebinds_hold(
+    repo: Repository,
+    tab: str,
+    rebinds: Sequence[Rebind],
+    seen: Mapping[str, Binding],
+    hows: Mapping[str, str | None],
+    binding: TabBinding | None,
+    finals: Mapping[str, str],
+) -> bool:
+    """Whether ``move_row_bindings`` would find no conflict now: the tab still has
+    ``binding`` and no row's entry changed under the plan. One read, nothing written."""
+    now = await load_bindings(repo)
+    if binding is None or now.binding(tab) != binding:
+        return False
+    return not _check_rebinds(now.rows.get(tab, {}), rebinds, seen, hows, finals)[1]
 
 
 async def move_row_bindings(
@@ -637,35 +750,19 @@ async def move_row_bindings(
             conflicts.extend(keys or [tab])
             return None
         bound = dict(entries.get(tab, {}))
-        moves: list[tuple[Rebind, bool, str | None]] = []  # (rebind, source is his, how)
-        for r in rebinds:
-            now = _binding(bound.get(r.old_key))
-            dest = bound.get(r.new_key)
-            confirmed = now == Binding(r.player_id, "confirmed")
-            if now != seen.get(r.old_key) and not confirmed:
-                conflicts.append(r.old_key)
-            if dest is not None and dest["player_id"] != r.player_id:
-                conflicts.append(r.new_key)
-            how = "confirmed" if confirmed else (r.how or hows.get(r.player_id))
-            moves.append((r, now is not None and now.player_id == r.player_id, how))
-        stores = {r.new_key: Binding(r.player_id, how) for r, _, how in moves}
-        for key, player_id in finals.items():
-            now = _binding(bound.get(key))
-            allowed = [seen.get(key), Binding(player_id, "confirmed")]
-            allowed += [stores[key]] if key in stores else []
-            if now not in allowed:
-                conflicts.append(key)
+        moves, found = _check_rebinds(bound, rebinds, seen, hows, finals)
+        conflicts.extend(found)
         if conflicts:
             return None
         if not rebinds and also is None:
             return None  # checked; nothing to write
-        for r, his, _ in moves:
-            if his:
-                del bound[r.old_key]
-        for r, _, how in moves:
-            dest = bound.get(r.new_key)
+        for m in moves:
+            if m.his:
+                del bound[m.rebind.old_key]
+        for m in moves:
+            dest = bound.get(m.rebind.new_key)
             if dest is None or dest.get("how") != "confirmed":
-                bound[r.new_key] = {"player_id": r.player_id, "how": how}
+                bound[m.rebind.new_key] = {"player_id": m.rebind.player_id, "how": m.how}
         entries[tab] = bound
         changed = {**doc, ROWS: entries}
         return changed if also is None else also(changed)
@@ -679,9 +776,10 @@ def _binding(entry: Mapping[str, Any] | None) -> Binding | None:
 
 
 async def load_row_bindings(repo: Repository, tab: str) -> dict[str, str]:
-    """The stored player ID for each bound row key on this tab."""
+    """The stored player ID for each bound row key on this tab. A disputed row's entry
+    names nobody and is left out: it proves no drop."""
     rows = (await load_bindings(repo)).rows.get(tab, {})
-    return {key: entry["player_id"] for key, entry in rows.items()}
+    return {key: entry["player_id"] for key, entry in rows.items() if entry["player_id"]}
 
 
 # ---------------------------------------------------------------- salaries for the app

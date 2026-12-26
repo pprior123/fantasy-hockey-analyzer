@@ -47,7 +47,7 @@ _RANK = {"C": 0, "LW": 1, "RW": 2, "D": 3, "G": 4}  # anything else ranks 5, las
 class Binding:
     """A stored row binding: the player a row key reads as, and how it was bound."""
 
-    player_id: str
+    player_id: str  # "": nobody (a disputed row, which was a departed player's)
     how: str | None
 
 
@@ -108,7 +108,7 @@ def plan_arrange(
     named = [r for r in rows if r.name]
     owners = Counter(r.player_id for r in named if r.status == "matched")
     refusals = [
-        f"Row {r.row} needs a match: confirm it in Admin"
+        f"Row {r.row} needs a match: confirm it in Admin, or drop it on Update my tab"
         for r in named
         if r.status != "matched" or r.player_id not in members or owners[r.player_id] > 1
     ]
@@ -220,7 +220,12 @@ def _key_refusals(
         seen.setdefault(key, r.row)
     for r, m in placed:
         stored = bindings.get(_new_key(m))
-        if stored is not None and stored.player_id != m.player_id:
+        if stored is not None and not stored.player_id:
+            refusals.append(
+                f"row {r.row}'s tidied name was another player's row: unbind your tab in Admin "
+                "and bind it again"
+            )
+        elif stored is not None and stored.player_id != m.player_id:
             other = members.get(stored.player_id)
             who = sheet_name(other) if other is not None else stored.player_id
             refusals.append(f"row {r.row} would read as {who}")

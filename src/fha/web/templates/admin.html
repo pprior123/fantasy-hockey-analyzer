@@ -158,6 +158,9 @@
       {% if rv.hint %}
       <p class="warn">Looks like <strong>{{ rv.hint.candidate.name }}</strong>{% if rv.hint_team %} ({{ rv.hint_team }}){% endif %}, {% if rv.hint.owner %}on <strong>{{ rv.hint.owner }}</strong>{% else %}available in Yahoo{% endif %}: a stale row.</p>
       {% endif %}
+      {% if rv.stale %}
+      <p class="bad">{{ rv.stale }}.{% if r.is_mine %} <a href="/admin/sheet/update">Update my tab →</a>{% endif %}</p>
+      {% else %}
       {% if rv.suggestions %}
       <div class="toolbar">
         {% for sg in rv.suggestions %}
@@ -181,6 +184,7 @@
         </select>
         <button class="btn secondary" type="submit">Choose from roster</button>
       </form>
+      {% endif %}
       {% endif %}
     </div>
     {% endfor %}

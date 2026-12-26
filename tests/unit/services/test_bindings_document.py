@@ -106,7 +106,7 @@ async def test_the_first_row_write_copies_the_legacy_rows_and_never_writes_the_o
 ):
     repo = await legacy_repo()
     # a writer that read tab_rev 0 on the legacy document applies
-    await confirm_row(repo, "Pinecone", "cy wall|F", "5", TabBinding(ONE.team_key, 0))
+    await confirm_row(repo, "Pinecone", "cy wall|F", "5", TabBinding(ONE.team_key, 0), None)
     rows = await stored_rows(repo)
     assert rows["Pinecone"] == {OET: CONFIRMED, "cy wall|F": {"player_id": "5", "how": "confirmed"}}
     assert rows["Maple"] == LEGACY_ROWS["Maple"]
@@ -172,11 +172,11 @@ async def test_a_migration_made_while_the_legacy_rows_are_read_is_kept_on_the_re
         doc = await reading(collection, doc_id)
         if doc_id == ROW_BINDINGS and repo.get is get:
             repo.get = reading  # type: ignore[method-assign]
-            await confirm_row(repo, "Maple", "ann ex|D", "8", TabBinding(TWO.team_key, 0))
+            await confirm_row(repo, "Maple", "ann ex|D", "8", TabBinding(TWO.team_key, 0), None)
         return doc
 
     repo.get = get  # type: ignore[method-assign]
-    await confirm_row(repo, "Pinecone", "cy wall|F", "5", binding)
+    await confirm_row(repo, "Pinecone", "cy wall|F", "5", binding, None)
     rows = await stored_rows(repo)
     assert rows["Maple"] == {
         **LEGACY_ROWS["Maple"],
@@ -250,10 +250,10 @@ async def test_a_confirm_validated_before_a_rebind_to_the_same_team_writes_nothi
     await rebound(repo)
     before = await repo.get(COLLECTION, TAB_BINDINGS)
     with pytest.raises(LeagueSheetServiceError, match=BINDING_CHANGED):
-        await confirm_row(repo, "Pinecone", OET, "3", validated)
+        await confirm_row(repo, "Pinecone", OET, "3", validated, None)
     assert await repo.get(COLLECTION, TAB_BINDINGS) == before
     with pytest.raises(LeagueSheetServiceError, match="isn't bound"):
-        await confirm_row(repo, "Pinecone", OET, "3", None)
+        await confirm_row(repo, "Pinecone", OET, "3", None, None)
 
 
 @pytest.mark.parametrize("change", ["unbound", "rebound"])

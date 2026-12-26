@@ -309,3 +309,50 @@ def test_a_strong_roster_name_outside_the_top_3_suppresses_the_hint() -> None:
         tab(row(8, "Bob Stone", "D", "BOS")), without, snapshot(without, team("t.2", "Team Y", BOB))
     )
     assert review.reviews[8].hint is not None  # the gate, not the lookup, hid it
+
+
+# ---------------------------------------------------------------- a departed player's row
+
+BOBS_TEAM = team("t.2", "Team Y", BOB)
+GONE = {"nobody here|F": {"player_id": "99", "how": "confirmed"}}
+
+
+def _stale_of(sheet_row: SheetRow, mine: bool, entries: dict[str, dict[str, str]]) -> str | None:
+    owner = replace(MINE, is_mine=mine)
+    report = match_tab(tab(sheet_row), owner, NO_ALIASES, entries)
+    review = review_tab(report, owner, snapshot(owner, BOBS_TEAM), NO_ALIASES)
+    return review.reviews[sheet_row.row].stale
+
+
+OWNERS = (
+    "Row 7 looks like another player's, so matching it would bring the old salary along. "
+    "Update my tab drops it and adds the new player"
+)
+
+
+def test_a_left_row_is_stale_on_every_tab_in_that_tabs_words() -> None:
+    left = row(7, "Nobody Here")
+    assert _stale_of(left, True, GONE) == OWNERS
+    assert _stale_of(left, False, GONE) == (
+        "Row 7 belonged to a player who isn't on this roster now. Only the tab's manager can "
+        "fix it, in the sheet"
+    )
+    assert _stale_of(left, True, {}) is None
+    assert _stale_of(left, False, {}) is None
+
+
+def test_the_hint_alone_blocks_a_match_only_on_the_owners_tab() -> None:
+    hinted = row(7, "Bob Stone", "D", "BOS")
+    assert _stale_of(hinted, True, {}) == OWNERS
+    assert _stale_of(hinted, False, {}) is None
+
+
+def test_an_outdated_nhl_team_hides_the_hint_only_on_another_tab() -> None:
+    traded = row(7, "Bob Stone", "D", "MTL")  # Bob plays for BOS now
+    assert _stale_of(traded, True, {}) == OWNERS
+    assert _stale_of(traded, False, {}) is None
+
+
+def test_a_disputed_row_is_stale_though_a_roster_name_fits() -> None:
+    entries = {"john smith|F": {"player_id": "99", "how": "written"}}
+    assert _stale_of(row(7, "John Smith", "LW"), True, entries) == OWNERS

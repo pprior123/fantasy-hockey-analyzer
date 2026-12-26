@@ -42,6 +42,7 @@ from fha.web.routes.admin import (
 )
 from tests.unit.league_sheet import sheets as s
 from tests.unit.league_sheet.xlsx_build import to_xlsx
+from tests.unit.services.repos import put_rows, stored_rows
 from tests.unit.web.helpers import SETTINGS, logged_in, make_app, make_services
 
 DEMO = demo_snapshot()
@@ -506,9 +507,12 @@ def test_rendering_admin_binds_nothing_and_changes_no_status() -> None:
     assert after == before
     assert writer_statuses(svc) == statuses
     assert statuses["zed nobody|F"] in ("review", "unmatched")
-    for key in ("zed nobody|F", f"{normalize_name(OTHER.name)}|F", "ira slot|D"):
+    for key in ("zed nobody|F", "ira slot|D"):
         assert key in confirm_forms(first)  # offered with suggestions, still unbound
-        assert key not in after["entries"]["Pinecone"]
+        assert key not in after["rows"]["Pinecone"]
+    stale = f"{normalize_name(OTHER.name)}|F"  # hinted: another player's, no controls
+    assert stale not in confirm_forms(first)
+    assert stale not in after["rows"]["Pinecone"]
     assert c.get("/admin").text == first
 
 
@@ -549,6 +553,108 @@ def test_confirming_a_row_not_up_for_review_is_refused(key: str, text: str) -> N
     c = review_client()
     form = {"tab": "Pinecone", "key": key, "player_id": TEAM1.roster[-1].player.player_id}
     assert post(c, "/admin/sheet/confirm", data=form) == {"kind": "error", "text": text}
+
+
+def two_tabs_client(svc: Any) -> TestClient:
+    """Team 2's tab, with a row that names a Team 1 player (a stale row there)."""
+    c = client(svc)
+    named = TEAM1.roster[0].player.name
+    grid = s.grid(
+        sheet_tab("Pinecone", TEAM1), sheet_tab("Maple", TEAM2, [s.Player(named, "C", "")])
+    )
+    upload_sheet(c, to_xlsx(grid))
+    post(c, "/admin/bind", data={"tab": "Maple", "team_key": TEAM2.team_key})
+    return c
+
+
+def test_on_another_tab_a_hinted_row_confirms_and_a_left_one_is_refused() -> None:
+    svc = make_services()
+    c = two_tabs_client(svc)
+    key = f"{normalize_name(TEAM1.roster[0].player.name)}|F"
+    form = {"tab": "Maple", "key": key, "player_id": TEAM2.roster[-1].player.player_id}
+    html = c.get("/admin").text
+    assert ": a stale row." in html
+    assert key in confirm_forms(html)
+
+    asyncio.run(put_rows(svc.repo, {"Maple": {key: {"player_id": "gone", "how": "confirmed"}}}))
+    assert key not in confirm_forms(c.get("/admin").text)
+    refused = post(c, "/admin/sheet/confirm", data=form)
+    assert refused["kind"] == "error"
+    assert "belonged to a player who isn't on this roster now" in refused["text"]
+
+    asyncio.run(put_rows(svc.repo, {}))
+    assert post(c, "/admin/sheet/confirm", data=form)["kind"] == "ok"
+
+
+def test_an_unbound_row_naming_a_traded_player_is_refused_on_the_owners_tab_only() -> None:
+    """SR-R1 F2: unbinding forgot the row's entry, and its team cell is out of date."""
+    svc = make_services()
+    c = client(svc)
+    assert FREE[0].nhl_team == "Mon"
+    position = FREE[0].display_position.split(",")[0]
+    old = s.Player(FREE[0].name, position, "TOR", 5_125_000)
+    upload_sheet(
+        c,
+        to_xlsx(s.grid(sheet_tab("Pinecone", TEAM1, [old]), sheet_tab("Maple", TEAM2, [old]))),
+    )
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    post(c, "/admin/bind", data={"tab": "Maple", "team_key": TEAM2.team_key})
+    key = row_key(old.name, position)
+    forms = {
+        tab: {"tab": tab, "key": key, "player_id": team.roster[-1].player.player_id}
+        for tab, team in (("Pinecone", TEAM1), ("Maple", TEAM2))
+    }
+    c.get("/admin")  # the page's own automatic matches are stored here
+    before = asyncio.run(stored_rows(svc.repo))
+    assert key not in before["Pinecone"]
+
+    refused = post(c, "/admin/sheet/confirm", data=forms["Pinecone"])
+    assert refused["kind"] == "error"
+    assert "looks like another player's, so matching it would bring the old" in refused["text"]
+    assert asyncio.run(stored_rows(svc.repo)) == before
+
+    assert post(c, "/admin/sheet/confirm", data=forms["Maple"])["kind"] == "ok"
+    picked = forms["Maple"]["player_id"]
+    assert asyncio.run(stored_rows(svc.repo))["Maple"][key]["player_id"] == picked
+
+
+def test_a_confirm_is_refused_when_the_rows_entry_changed_since_the_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    svc = make_services()
+    c = review_client(svc)
+    c.get("/admin")
+    key = "zed nobody|F"
+    changed = {"player_id": "", "how": "disputed"}
+    real = admin.confirm_row
+
+    async def disputed_first(repo: Any, *args: Any) -> None:
+        await put_rows(repo, {"Pinecone": {key: changed}})
+        await real(repo, *args)
+
+    monkeypatch.setattr(admin, "confirm_row", disputed_first)
+    form = {"tab": "Pinecone", "key": key, "player_id": TEAM1.roster[-1].player.player_id}
+    assert post(c, "/admin/sheet/confirm", data=form) == {
+        "kind": "error",
+        "text": "Pinecone: the row's match changed: check it again.",
+    }
+    assert asyncio.run(stored_rows(svc.repo)) == {"Pinecone": {key: changed}}
+
+
+@pytest.mark.parametrize("case", ["shared", "stale"])
+def test_the_confirm_refuses_in_order_shared_key_then_stale_then_the_roster(case: str) -> None:
+    svc = make_services()
+    c = client(svc)
+    zed = s.Player("Zed Nobody", "C", "TBL", 900_000)
+    rows = [zed, zed] if case == "shared" else [zed]
+    upload_sheet(c, to_xlsx(s.grid(sheet_tab("Pinecone", TEAM1, rows))))
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    key = "zed nobody|F"
+    asyncio.run(put_rows(svc.repo, {"Pinecone": {key: {"player_id": "gone", "how": "auto"}}}))
+    form = {"tab": "Pinecone", "key": key, "player_id": "nobody at all"}
+    text = post(c, "/admin/sheet/confirm", data=form)["text"]
+    wanted = "read the same" if case == "shared" else "looks like another player's"
+    assert wanted in text
 
 
 def test_confirming_a_matched_row_is_refused() -> None:

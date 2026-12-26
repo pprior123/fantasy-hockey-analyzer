@@ -22,7 +22,7 @@ from fha.domain.sheet_update import Change, TabRow
 from fha.services import sheet_tidy
 from fha.services.clock import Clock
 from fha.services.free_agents import row_key
-from fha.services.league_sheet import load_league_sheet, read_league_sheet
+from fha.services.league_sheet import load_league_sheet, load_row_bindings, read_league_sheet
 from fha.services.refresh import RefreshService
 from fha.services.settings import COLLECTION as CONFIG
 from fha.services.sheet_arrange import ArrangeUpdate, write_arrange
@@ -406,7 +406,7 @@ async def _update_from(
     for attempt_id in attempts:
         await repo.delete(WRITE_ATTEMPTS, attempt_id)
 
-    preview = await prepare_update(repo, snapshot, sheet)
+    preview = await prepare_update(repo, snapshot, sheet, save_disputes=True)
     if preview.problem_code is not None:
         return skipped(preview.problem_code)
     if preview.plan is None:
@@ -429,6 +429,7 @@ async def _update_from(
         return None
 
     unidentified: tuple[int, ...] = ()
+    planned: SheetUpdate | None = None
     mine = snapshot.my_team
     if mine is None:
         return skipped("problem_no_team")
@@ -437,19 +438,28 @@ async def _update_from(
     async def eligibility_issue() -> str | None:
         return await _eligibility_issue(repo, refresh, fetched_at)
 
-    async def before_post() -> str | None:
-        try:
-            return await eligibility_issue()
-        except RepositoryError:
-            return "storage_failed"
-
-    async def before_write(update: SheetUpdate, bindings: Mapping[str, str]) -> str | None:
+    def drops_issue(update: SheetUpdate, bindings: Mapping[str, str]) -> str | None:
         nonlocal unidentified
         if update.plan is None:
             return "tab_changed"
         unidentified = _unidentified_drops(update.plan.changes, update.rows, bindings, roster)
-        if unidentified:
-            return "unidentified_drop"
+        return "unidentified_drop" if unidentified else None
+
+    async def before_post() -> str | None:
+        # The drops again, on the entries as they are now (a row may be disputed since
+        # before_write); eligibility stays the last read before the send.
+        try:  # write_update checks before_write first, so planned and its tab are set
+            update = cast(SheetUpdate, planned)
+            bindings = await load_row_bindings(repo, cast(ParsedTab, update.tab).name)
+            return drops_issue(update, bindings) or await eligibility_issue()
+        except RepositoryError:
+            return "storage_failed"
+
+    async def before_write(update: SheetUpdate, bindings: Mapping[str, str]) -> str | None:
+        nonlocal planned
+        planned = update
+        if (issue := drops_issue(update, bindings)) is not None:
+            return issue
         if (issue := await eligibility_issue()) is not None:
             return issue
         if has_unresolved_attempt(await repo.all(WRITE_ATTEMPTS), clock.now()):

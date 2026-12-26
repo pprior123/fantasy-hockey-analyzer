@@ -16,7 +16,6 @@ from fha.services.league_sheet import (
     CONSENT_REV,
     TAB_BINDINGS,
     bind_tab,
-    confirm_row,
 )
 from fha.services.sheet_tidy import (
     CHANGED,
@@ -35,7 +34,8 @@ from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import current_binding
+from tests.unit.services.repos import BeforeLastCheck
+from tests.unit.services.repos import confirm as confirm_entry
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO, Interleaved
 from tests.unit.services.test_sheet_arrange_service import SYNCED
 from tests.unit.services.test_sheet_arrange_write import (
@@ -79,8 +79,9 @@ async def confirm(
     sheet: str = SHEET,
     before_post: Any = None,
     rev: int | None = None,
+    writer: FakeLeagueSheetWriter | None = None,
 ):  # type: ignore[no-untyped-def]
-    writer = FakeLeagueSheetWriter()
+    writer = writer or FakeLeagueSheetWriter()
     result = await confirm_tidy(
         repo,
         Clock(),
@@ -243,6 +244,20 @@ async def test_a_binding_change_during_the_write_leaves_rebinds_and_consent_unsa
     assert await repo.all(WRITE_ATTEMPTS) == {}  # the cells are verified
 
 
+async def test_a_row_changed_before_the_last_check_is_refused_in_the_tidys_words() -> None:
+    repo = await bound_repo()
+    shown = await preview(live(SYNCED, TAB_TWO), repo)
+    writer = BeforeLastCheck(lambda: confirm_entry(repo, "Pinecone", NEW_KEY, "1"))
+    result, _ = await confirm(shown.digest, live(SYNCED, TAB_TWO), repo=repo, writer=writer)
+    assert (result.kind, result.code) == ("refused", "tab_changed")
+    assert result.message == (
+        "Nothing was written: the tab or your roster changed since the preview. "
+        "Check the new preview."
+    )
+    assert writer.writes == []
+    assert await consent(repo) is None
+
+
 async def test_another_tab_rebound_during_the_write_leaves_consent_saved() -> None:
     repo = await bound_repo()
     shown = await preview(live(SYNCED, TAB_TWO), repo)
@@ -278,7 +293,7 @@ async def test_ordering_unverified_saves_no_consent() -> None:
     shown = await preview(live(SYNCED, TAB_TWO), repo)
 
     async def admin_confirm() -> None:
-        await confirm_row(repo, "Pinecone", NEW_KEY, "1", await current_binding(repo, "Pinecone"))
+        await confirm_entry(repo, "Pinecone", NEW_KEY, "1")
 
     result, _ = await confirm(
         shown.digest,
@@ -439,7 +454,9 @@ async def test_keep_in_order_refuses_a_plan_with_a_problem_or_refusal() -> None:
     typo = replace(ARRANGED, players=[s.Player("Nobody, Zed", "C", "TB", 5_000_000)])
     result = await keep("x", live(typo, TAB_TWO), repo)
     assert (result.kind, result.code) == ("refused", "refusal")
-    assert result.message == "Nothing was saved: Row 7 needs a match: confirm it in Admin"
+    assert result.message == (
+        "Nothing was saved: Row 7 needs a match: confirm it in Admin, or drop it on Update my tab"
+    )
     assert await consent(repo) is None
 
 
@@ -478,13 +495,12 @@ async def interleaved(at: str) -> Interleaved:
 
 
 async def confirm_at_ada(repo: InMemoryRepository, player_id: str) -> None:
-    binding = await current_binding(repo, "Pinecone")
-    await confirm_row(repo, "Pinecone", ADA_KEY, player_id, binding)
+    await confirm_entry(repo, "Pinecone", ADA_KEY, player_id)
 
 
-async def test_a_confirm_just_after_the_plans_one_read_is_caught_at_the_rebinds() -> None:
+async def test_a_confirm_just_after_the_plans_one_read_is_caught_before_sending() -> None:
     """F2 probe 1: the plan and the rebinds' expectations are one read, so a confirm
-    landing right after it is caught when the rebinds persist (TO-F2b)."""
+    landing right after it is caught: by the last check before sending (SR-R1 F1)."""
     repo = await interleaved("read")
     shown = await preview(live(SYNCED, TAB_TWO), repo)
 
@@ -492,12 +508,10 @@ async def test_a_confirm_just_after_the_plans_one_read_is_caught_at_the_rebinds(
         await confirm_at_ada(repo, "3")
 
     repo.between = owner_confirms
-    result, writer = await confirm(
-        shown.digest, live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo
-    )
+    result, writer = await confirm(shown.digest, live(SYNCED, TAB_TWO), repo=repo)
     assert repo.between is None  # it ran, after the plan's read
-    assert (result.kind, result.code) == ("written", "ordering_unverified"), result.message
-    assert len(writer.writes) == 1
+    assert (result.kind, result.code) == ("refused", "tab_changed"), result.message
+    assert writer.writes == []
     bound = await pinecone(repo)
     assert bound == {ADA_KEY: {"player_id": "3", "how": "confirmed"}}  # it stands, alone
     assert await consent(repo) is None

@@ -8,6 +8,8 @@
     to IR      = a counted row whose player now sits in an IR slot
     back       = an IR row whose player is now outside IR
     add        = a roster player in no row
+    gap        = a matched row whose salary is missing or over $1 from the known cap hit
+    salary     = a gap whose player the owner asked to correct (``priced``)
 
 Rows are never inserted or deleted: a drop clears the row's four cells (name,
 position, team, salary; a salary cell with no number is cleared even if it
@@ -15,6 +17,10 @@ looks blank, since it may hold text), a move copies them verbatim to a free row 
 kind, and an add writes ``Last, First`` with Yahoo's position and team codes and
 the cap hit. Free rows: the rows this plan frees first, in row order, then the
 tab's blank rows. Column A (the IR labels) and the header row are never written.
+
+A ``salary`` change writes the known cap hit in the player's salary cell; with a
+move in the same plan, in the row he moves to, in place of the copied salary. A gap
+nobody asked about changes nothing: the sheet's salary stands.
 
     payroll_after = payroll + Σ (new - old salary) over counted cells that change
     room_after    = cap - payroll_after             # must be >= 0
@@ -30,6 +36,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 CellValue = str | int | None
+ROUNDING = 1  # dollars: the sheet's parser and the salary CSV round separately
 SLACK = 3  # rows over the slot counts a stale tab may list before the shape is doubted
 RowStatus = Literal["matched", "unmatched", "review"]  # review: REVIEW or AMBIGUOUS
 
@@ -83,7 +90,18 @@ class Member:
     position: str  # Yahoo's display position, e.g. "C,LW"
     team: str  # Yahoo's NHL team code, e.g. "TB"
     in_ir: bool
-    aav: int | None  # the cap hit for a player in no row; None: unknown
+    aav: int | None  # the known cap hit, for a new or a priced row; None: unknown
+
+
+@dataclass(frozen=True)
+class SalaryGap:
+    """A matched row whose salary disagrees with the player's known cap hit."""
+
+    row: int
+    player_id: str
+    name: str  # as the sheet has it
+    sheet: int | None  # None: the cell holds no number
+    known: int
 
 
 @dataclass(frozen=True)
@@ -94,12 +112,13 @@ class CellEdit:
     new: CellValue
 
 
-Action = Literal["drop", "to_ir", "back", "add"]
+Action = Literal["drop", "to_ir", "back", "salary", "add"]
 
 
 @dataclass(frozen=True)
 class Change:
-    """One player-level change, for the preview."""
+    """One player-level change, for the preview. A ``salary`` change follows the move it
+    belongs to, with the same rows; without a move both rows are the player's row."""
 
     action: Action
     name: str
@@ -142,6 +161,24 @@ def sheet_name(member: Member) -> str:
     return f"{last}, {first}" if first and last else (last or first)
 
 
+def salary_gaps(
+    rows: Iterable[TabRow], layout: TabLayout, roster: Iterable[Member]
+) -> tuple[SalaryGap, ...]:
+    """The matched rows, counted or in the IR block, whose salary is missing or more than
+    ``ROUNDING`` from the player's known cap hit. No known cap hit: nothing to compare."""
+    known = {m.player_id: m.aav for m in roster}
+    gaps = []
+    for r in rows:
+        if r.status != "matched" or r.player_id is None:
+            continue
+        if not r.counted and not in_ir_block(r.row, layout):
+            continue  # it may be a contact line
+        aav = known.get(r.player_id)
+        if aav is not None and (r.salary is None or abs(r.salary - aav) > ROUNDING):
+            gaps.append(SalaryGap(r.row, r.player_id, r.name, r.salary, aav))
+    return tuple(gaps)
+
+
 def plan_update(
     rows: Sequence[TabRow],
     layout: TabLayout,
@@ -153,10 +190,13 @@ def plan_update(
     active_slots: int,
     ir_slots: int,
     ticked: Collection[int] = (),
+    priced: Collection[str] = (),
 ) -> UpdatePlan:
     """The edits that make the tab match ``roster``, or the reasons it can't.
 
     ``ticked``: rows awaiting match review that the owner marked as dropped.
+    ``priced``: player IDs whose row the owner asked to set to the known cap hit; an ID
+    with no salary gap is ignored.
     ``active_slots`` / ``ir_slots``: the league's non-IR and IR slot counts.
     """
     refusals: list[str] = []
@@ -207,15 +247,27 @@ def plan_update(
     # tell from a blank: its clear is always sent, so no text outlives the row.
     always = {(r.row, layout.salary_column) for r in freed if r.salary is None}
     changes = [Change("drop", r.name, r.row, None) for r in drops]
+    known = {g.row: g.known for g in salary_gaps(rows, layout, roster) if g.player_id in priced}
     added: list[tuple[int, str]] = []
     for into_ir, moves, pool in ((True, to_ir, ir_pool), (False, back, counted_pool)):
         for m, r in moves:
-            if r.salary is None or r.has_formula:
+            if r.has_formula or (r.salary is None and r.row not in known):
                 refusals.append(_unmovable(r))
             target = _take(pool, m, into_ir, refusals)
             if target is not None:
                 cells.update({(target, c): v for c, v in olds[r.row].items()})
+                if r.row in known:
+                    cells[target, layout.salary_column] = known[r.row]
             changes.append(Change("to_ir" if into_ir else "back", r.name, r.row, target))
+            if r.row in known:
+                changes.append(Change("salary", r.name, r.row, target))
+    moved = {r.row for _, r in moving}
+    for r in rows:
+        if r.row in known and r.row not in moved:
+            if r.has_formula:
+                refusals.append(_formula(r))
+            cells[r.row, layout.salary_column] = known[r.row]
+            changes.append(Change("salary", r.name, r.row, r.row))
     if adds and (layout.position_column is None or layout.team_column is None):
         refusals.append("the tab has no position or NHL team column, so a new row can't be written")
     for m in adds:
@@ -229,7 +281,7 @@ def plan_update(
 
     for r in drops:
         if r.has_formula:
-            refusals.append(f"row {r.row} ({r.name}) holds a formula: change it by hand")
+            refusals.append(_formula(r))
 
     edits = tuple(
         CellEdit(row, col, olds.get(row, {}).get(col), new)
@@ -342,6 +394,10 @@ def _take(pool: list[int], m: Member, into_ir: bool, refusals: list[str]) -> int
     where = "IR row below the PAYROLL range" if into_ir else "blank row inside the PAYROLL range"
     refusals.append(f"no free {where} for {m.full_name}: add one to the tab by hand")
     return None
+
+
+def _formula(r: TabRow) -> str:
+    return f"row {r.row} ({r.name}) holds a formula: change it by hand"
 
 
 def _unmovable(r: TabRow) -> str:

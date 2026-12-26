@@ -245,10 +245,16 @@ league's slots or its PAYROLL range spans more than twice the roster spots
 block right below the range (it may be a contact line: it is named by its row
 number only, and never shown as a change or a review row), a cell to change holds a formula, a row to
 move has no salary number, a row awaits match review (unless the owner ticks
-it as dropped), no free row is left, or an incoming cap hit is unknown. Slot
+it as dropped; for a departed player's row, §6, the tick is the only way: "row N
+(<name>) may be another player's: tick “drop this row” to add the new player at
+the known cap hit"), no free row is left, or an incoming cap hit is unknown. Slot
 counts (from the league settings) are checked as invariants. On manual
 confirmation, the app fetches the Yahoo roster afresh, re-reads the sheet,
-and recomputes the plan. A failed Yahoo fetch stops the confirmation. A manual
+and recomputes the plan. A tick that would change no cell (the new player's row
+reads exactly as the departed one's, salary included) has nothing to confirm:
+the preview says the row already holds these values and that unbinding and
+binding the tab matches it, forgetting the tab's confirmed rows and turning off
+Keep my tab in order. A failed Yahoo fetch stops the confirmation. A manual
 write requires the same digest as the owner's signed preview (valid for 10
 minutes). Every write to the tab (manual or automatic, an update or an
 arrange, below) reads the tab's write generation just before the sheet read
@@ -338,14 +344,16 @@ It refuses unless, from one fresh read: the tab is in sync
 (an update would change nothing and refuse nothing; otherwise "Update your tab
 first"); every named row in the counted range
 and the IR block is matched, each to a distinct player on the roster ("Row N
-needs a match: confirm it in Admin"); the name, position, team and salary
-columns are four distinct recognised columns ("your tab's position or team
-column isn't recognised"); no parsed cell of those rows holds a formula ("row
+needs a match: confirm it in Admin, or drop it on Update my tab"); the name,
+position, team and salary columns are four distinct recognised columns ("your
+tab's position or team column isn't recognised"); no parsed cell of those rows holds a formula ("row
 N holds a formula"); every named row's salary is a whole number of dollars as
 read ("row N's salary isn't a whole-dollar number"); every player has a Yahoo
 name ("<id>'s name is missing from Yahoo"); and every final row reads as its
 own player ("rows N and M would read as the same player", "row N would read
-as <player>"). The preview lists the refusals of every condition but the
+as <player>", or, for a key that was a departed player's row (§6), "row N's tidied
+name was another player's row: unbind your tab in Admin and bind it again").
+The preview lists the refusals of every condition but the
 last together, and the last one's (the final rows' keys) only when there are
 none of the others, since keys mean nothing until names and matches are sound;
 the confirm reports the first refusal. A row needing a match comes before
@@ -685,6 +693,18 @@ league-sheet row is saved only while the player isn't bound at another row
 key of that tab (`docs/plans/tab-order.md` §0.9); the owner's confirms are
 unaffected.
 
+A row is **left** when its stored binding names a player who isn't on the tab's
+roster now (`docs/plans/stale-row-salary.md` §2.1). On the owner's tab a left row
+is never matched to another player, by the cascade, an alias or a confirm, since
+its salary is the old player's. If the cascade finds nobody, it is a dropped
+player's row. If it finds someone, the row is **disputed** (it may have been
+retyped by hand): it awaits review, takes no player, and its binding is replaced
+by one that names nobody, so it stays left even if the old player returns, and it
+never proves an automatic drop. The way out is "drop this row" on Update my tab.
+An undisputed left row whose player returns is his again. On the other tabs a
+left row is matched by name again, as its manager keeps it. Unbinding a tab
+forgets its row bindings, and with them which rows are left.
+
 League-sheet rows are matched **only against the bound Yahoo team's roster**
 (~27 candidates), which makes surname-only entries ("Andersen") and typos
 ("Oetterger") resolvable: a unique surname within the roster is a match,
@@ -722,11 +742,18 @@ rank.
   writer's rule). A nameless line (a buyout) is listed without controls; an
   IR-labelled row below the block isn't listed (it may be a contact line). The
   confirm endpoint refuses any other row, and still accepts only a player on
-  the tab's Yahoo roster. It also refuses a row whose key (normalized name and
-  position group) another row of the tab shares, listed or not: binding it
-  would put both rows on one player. The refusal, shown on the row in place of
+  the tab's Yahoo roster. It writes only while the row's stored binding is the
+  one the owner's report saw ("the row's match changed: check it again"). It
+  also refuses a row whose key (normalized name and position group) another
+  row of the tab shares, listed or not: binding it would put both rows on one player. The refusal, shown on the row in place of
   its controls, names the rows by number only ("rows 9 and 22 read the same
   (name and position); change one in the sheet").
+- **A departed player's row has no controls**, and the endpoint refuses it for
+  the same reason. On the owner's tab, a left row or one with the stale-row hint:
+  "Row N looks like another player's, so matching it would bring the old salary
+  along. Update my tab drops it and adds the new player." On another tab, a left
+  row the cascade can't match: "Row N belonged to a player who isn't on this
+  roster now. Only the tab's manager can fix it, in the sheet."
 - **Rows the page doesn't list stay unseen.** Admin's "Unknown NHL teams"
   warning reads only the listed rows' team cells. When a tab's only
   discrepancy is unlisted rows, its badge says so by row number only ("Row 31,
@@ -749,7 +776,9 @@ rank.
   available players (the bound roster excluded, each player once), may find
   exactly one player (on the row's NHL team when it's known): "Looks like
   **Bob Smith** (TOR), on **Team X**: a stale row" (or "available in Yahoo").
-  A hint only, never a binding; zero or several hits give none.
+  Never a binding; zero or several hits give none. On the owner's tab it also
+  blocks a match (above); on the others it is a hint only, since a manager's
+  wrong name must stay matchable.
 - **Choose from roster.** A select of every player on the roster by name,
   "Name · Pos · Team", with "(on row N)" for matched ones, posting to the same
   confirm endpoint. It starts on an empty "Pick a player" placeholder and is

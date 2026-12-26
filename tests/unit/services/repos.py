@@ -54,9 +54,11 @@ async def current_binding(repo: Repository, tab: str) -> TabBinding | None:
 
 
 async def confirm(repo: Repository, tab: str, key: str, player_id: str) -> None:
-    """``confirm_row`` under the tab's binding as stored now (a validated report's,
-    in the app)."""
-    await confirm_row(repo, tab, key, player_id, await current_binding(repo, tab))
+    """``confirm_row`` under the tab's binding and row entry as stored now (a validated
+    report's, in the app)."""
+    bound = await load_bindings(repo)
+    seen = bound.rows.get(tab, {}).get(key)
+    await confirm_row(repo, tab, key, player_id, bound.binding(tab), seen)
 
 
 class AfterClaim(InMemoryRepository):

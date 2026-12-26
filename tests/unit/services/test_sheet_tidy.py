@@ -16,7 +16,6 @@ from fha.services.league_sheet import (
     CONSENT_REV,
     TAB_BINDINGS,
     bind_tab,
-    confirm_row,
 )
 from fha.services.sheet_tidy import (
     CHANGED,
@@ -35,7 +34,7 @@ from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import current_binding
+from tests.unit.services.repos import confirm as confirm_entry
 from tests.unit.services.test_league_sheet_service import ONE, TAB_TWO, TWO, Interleaved
 from tests.unit.services.test_sheet_arrange_service import SYNCED
 from tests.unit.services.test_sheet_arrange_write import (
@@ -278,7 +277,7 @@ async def test_ordering_unverified_saves_no_consent() -> None:
     shown = await preview(live(SYNCED, TAB_TWO), repo)
 
     async def admin_confirm() -> None:
-        await confirm_row(repo, "Pinecone", NEW_KEY, "1", await current_binding(repo, "Pinecone"))
+        await confirm_entry(repo, "Pinecone", NEW_KEY, "1")
 
     result, _ = await confirm(
         shown.digest,
@@ -439,7 +438,9 @@ async def test_keep_in_order_refuses_a_plan_with_a_problem_or_refusal() -> None:
     typo = replace(ARRANGED, players=[s.Player("Nobody, Zed", "C", "TB", 5_000_000)])
     result = await keep("x", live(typo, TAB_TWO), repo)
     assert (result.kind, result.code) == ("refused", "refusal")
-    assert result.message == "Nothing was saved: Row 7 needs a match: confirm it in Admin"
+    assert result.message == (
+        "Nothing was saved: Row 7 needs a match: confirm it in Admin, or drop it on Update my tab"
+    )
     assert await consent(repo) is None
 
 
@@ -478,8 +479,7 @@ async def interleaved(at: str) -> Interleaved:
 
 
 async def confirm_at_ada(repo: InMemoryRepository, player_id: str) -> None:
-    binding = await current_binding(repo, "Pinecone")
-    await confirm_row(repo, "Pinecone", ADA_KEY, player_id, binding)
+    await confirm_entry(repo, "Pinecone", ADA_KEY, player_id)
 
 
 async def test_a_confirm_just_after_the_plans_one_read_is_caught_at_the_rebinds() -> None:

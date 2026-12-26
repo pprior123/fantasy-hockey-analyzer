@@ -51,6 +51,7 @@ from fha.services.free_agents import (
 from fha.services.league_sheet import (
     Bindings,
     LeagueSheetServiceError,
+    TabReport,
     bind_tab,
     confirm_row,
     load_league_sheet,
@@ -62,12 +63,11 @@ from fha.services.league_sheet import (
     load_bindings as load_sheet_bindings,
 )
 from fha.services.match_review import (
+    ReviewRow,
     TabReview,
     hidden_note,
     listed_rows,
-    review_rows,
     review_tab,
-    shared_key,
     unknown_teams,
 )
 from fha.services.settings import SettingsError, load_rating_settings, save_rating_settings
@@ -351,6 +351,15 @@ def _tab_reviews(data: PageData, aliases: Aliases) -> dict[str, TabReview]:
     }
 
 
+async def _row_reviews(repo: Repository, data: PageData, report: TabReport) -> dict[str, ReviewRow]:
+    """A bound tab's rows up for review by key, as the page shows them (rows that share
+    a key carry the same refusal). A report's team is always one of the snapshot's."""
+    snapshot = data.view.snapshot
+    team = next(t for t in snapshot.teams if t.team_key == report.team_key)
+    review = review_tab(report, team, snapshot, await load_aliases(repo))
+    return {r.match.key: r for r in review.reviews.values()}
+
+
 def _sheet_source(sheet: object | None) -> str:
     kind = type(sheet).__name__ if sheet is not None else None
     return {
@@ -503,15 +512,17 @@ async def sheet_confirm(
             raise InputError(f"tab {_short(tab)!r} isn't bound to a team yet")
         if key not in {m.key for m in report.rows}:
             raise InputError("that row isn't on the tab")
-        if key not in {m.key for m in review_rows(report)}:
+        review = (await _row_reviews(svc.repo, data, report)).get(key)
+        if review is None:
             raise InputError("that row isn't up for review")
-        shared = shared_key(report, key)
-        if shared is not None:
-            raise InputError(shared)
+        if review.shared is not None:
+            raise InputError(review.shared)
+        if review.stale is not None:
+            raise InputError(review.stale)
         team = data.view.team(report.team_key)
         if team is None or player_id not in team.player_ids:
             raise InputError("that player isn't on the tab's Yahoo roster")
-        await confirm_row(svc.repo, tab, key, player_id, report.binding)
+        await confirm_row(svc.repo, tab, key, player_id, report.binding, review.match.stored)
     except (InputError, LeagueSheetServiceError, RepositoryError) as e:
         return _back(request, "error", f"{_short(tab)}: {_why(e)}.", anchor="discrepancies")
     return _back(request, "ok", f"{tab}: row matched.", anchor="discrepancies")

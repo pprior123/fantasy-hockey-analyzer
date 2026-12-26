@@ -496,8 +496,20 @@ def test_an_unticked_review_row_is_neither_dropped_nor_written() -> None:
     p = plan(rows, ROSTER[:3] + ROSTER[4:])
     assert p.changes == ()
     assert p.refusals == (
-        "row 10 (Di) awaits match review: confirm it in Admin, or tick “drop this row”",
+        "row 10 (Di) awaits match review: tick “drop this row”, or confirm it in Admin",
     )
+
+
+def test_a_left_rows_refusal_asks_for_the_tick_only() -> None:
+    di = replace(ROWS[3], status="review", player_id=None, left=True)
+    rows = (*ROWS[:3], di, ROWS[4])
+    p = plan(rows, ROSTER[:3] + ROSTER[4:])
+    assert (p.changes, p.edits) == ((), ())
+    assert p.refusals == (
+        "row 10 (Di) may be another player's: tick “drop this row” to add the new player at "
+        "the known cap hit",
+    )
+    assert [c.action for c in plan(rows, ROSTER[:3] + ROSTER[4:], ticked={10}).changes] == ["drop"]
 
 
 def test_a_stale_player_id_on_an_unmatched_row_is_not_a_match() -> None:

@@ -561,14 +561,15 @@ async def test_a_binding_removed_during_the_final_read_blocks_the_drop() -> None
     assert writer.writes == []
 
 
-async def test_a_row_whose_suppressed_save_deleted_its_entry_is_an_unidentified_drop() -> None:
-    """Ada's row key holds 99 (left the roster) and Ada is bound at another key: the
-    page's save for her row is suppressed and 99's entry deleted (plan tab-order
-    §0.9, F3). When Ada then leaves the roster, her row proves nothing: refused."""
+async def test_a_disputed_row_whose_matching_player_leaves_is_an_unidentified_drop() -> None:
+    """Ada's row key holds 99 (left the roster) and Ada is bound at another key: her row
+    is disputed, so 99's entry is replaced by one that names nobody (plan
+    stale-row-salary §2.1). When Ada then leaves the roster, her row proves nothing:
+    refused."""
     knight = row_key("Ada Knight", "C")
     app = await setup(bindings={row_key("Zed Nobody", "C"): "98", knight: "99", "elsewhere|F": "1"})
     await tab_reports(app.repo, OLD, [ONE, TWO], NO_ALIASES)
-    assert knight not in (await stored_rows(app.repo))["Pinecone"]
+    assert (await stored_rows(app.repo))["Pinecone"][knight] == {"player_id": "", "how": "disputed"}
     app.yahoo_now(replace(ONE, roster=ONE.roster[1:]), TWO)
     writer = FakeLeagueSheetWriter()
     result = await app.run(Sheet(OLD, OLD), writer)

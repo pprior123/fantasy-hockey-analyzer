@@ -55,6 +55,7 @@ class TabRow:
     player_id: str | None = None  # the matched roster player
     has_formula: bool = False
     negative_salary: bool = False
+    left: bool = False  # it was matched to a player who isn't on the roster now
 
 
 @dataclass(frozen=True)
@@ -217,8 +218,11 @@ def plan_update(
     for r in rows:
         if r.status == "review" and r.row not in ticked:
             refusals.append(
-                f"row {r.row} ({r.name}) awaits match review: confirm it in Admin, "
-                "or tick “drop this row”"
+                f"row {r.row} ({r.name}) may be another player's: tick “drop this row” to add "
+                "the new player at the known cap hit"
+                if r.left
+                else f"row {r.row} ({r.name}) awaits match review: tick “drop this row”, "
+                "or confirm it in Admin"
             )
     # A matched player moves when his row's kind disagrees with his slot.
     # Player-ID order, not Yahoo's roster order: a lineup shuffle between the preview and

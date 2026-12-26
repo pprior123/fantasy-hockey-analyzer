@@ -12,6 +12,9 @@ binds a row or is stored; the owner confirms a pick through ``/admin/sheet/confi
 - ``shared_key`` is the rows that read the same as a review row (name and
   position group): binding the key would put them all on one player, so the
   confirm endpoint refuses and the page says so by row numbers.
+- ``ReviewRow.stale`` is why a departed player's row can't be confirmed (plan
+  stale-row-salary §2.1): its stored entry names someone off the roster or, on the
+  owner's tab only, the hint names one. The page and the endpoint share it.
 - ``unknown_teams`` and ``hidden_note`` keep a row the page doesn't list out of
   the warning and the badge: its cells are never shown (SPEC §4a).
 - ``review_tab`` decorates one report: each review row's suggestions (ranked after
@@ -39,6 +42,7 @@ class ReviewRow:
     suggestions: tuple[Suggestion, ...]
     hint: Outside | None
     shared: str | None = None  # why the row can't be confirmed (``shared_key``)
+    stale: str | None = None  # why a departed player's row can't be confirmed
 
     @property
     def hint_team(self) -> str | None:
@@ -81,6 +85,22 @@ def shared_key(report: TabReport, key: str) -> str | None:
     if len(rows) < 2:
         return None
     return f"rows {_numbers(rows)} read the same (name and position); change one in the sheet"
+
+
+def _stale(m: RowMatch, hint: Outside | None, mine: bool) -> str | None:
+    """The refusal for a row that is another player's. A hint alone refuses only on the
+    owner's tab: elsewhere a manager's wrong name must stay matchable."""
+    if mine and (m.left or hint is not None):
+        return (
+            f"Row {m.row.row} looks like another player's, so matching it would bring the old "
+            "salary along. Update my tab drops it and adds the new player"
+        )
+    if m.left:
+        return (
+            f"Row {m.row.row} belonged to a player who isn't on this roster now. Only the tab's "
+            "manager can fix it, in the sheet"
+        )
+    return None
 
 
 def unknown_teams(report: TabReport) -> tuple[str, ...]:
@@ -159,7 +179,9 @@ def review_tab(
         if others is None:
             others = outside(snapshot, team)
         hint = stale_hint(query, others, found.best_name, aliases)
-        reviews[m.row.row] = ReviewRow(m, found.top, hint, shared_key(report, m.key))
+        reviews[m.row.row] = ReviewRow(
+            m, found.top, hint, shared_key(report, m.key), _stale(m, hint, team.is_mine)
+        )
     chooser = tuple(
         Choice(c.player_id, _label(c.name, c.position, c.team, taken.get(c.player_id, [])))
         for c in sorted(roster, key=lambda c: (c.name, c.player_id))

@@ -178,13 +178,14 @@ def build_update(
 
 
 def digest(tab: ParsedTab, rows: Sequence[TabRow], plan: UpdatePlan, ticked: Sequence[int]) -> str:
-    """A SHA-256 of what the owner sees: the tab's state, the edits and the ticks."""
+    """A SHA-256 of what the owner sees: the tab's state, the edits and the ticks. A row's
+    ``left`` shows only in the refusals, which are included."""
     state = {
         "tab": tab.name,
         "sheet_id": tab.sheet_id,
         "payroll": tab.payroll,
         "cap": plan.cap,
-        "rows": [asdict(r) for r in rows],
+        "rows": [{k: v for k, v in asdict(r).items() if k != "left"} for r in rows],
         "edits": [asdict(e) for e in plan.edits],
         "refusals": list(plan.refusals),
         "ticked": list(ticked),
@@ -219,7 +220,7 @@ def _row(match: RowMatch) -> TabRow:
         if match.player_id is not None
         else ("review" if status in (Status.REVIEW, Status.AMBIGUOUS) else "unmatched")
     )
-    return _tab_row(match.row, kind, match.player_id)
+    return replace(_tab_row(match.row, kind, match.player_id), left=match.left)
 
 
 def _tab_row(r: SheetRow, kind: RowStatus, player_id: str | None) -> TabRow:

@@ -276,8 +276,8 @@ def test_an_unmatched_or_review_row_needs_a_match() -> None:
     )
     p = arrange(rows)
     assert p.refusals[:2] == (
-        "Row 7 needs a match: confirm it in Admin",
-        "Row 8 needs a match: confirm it in Admin",
+        "Row 7 needs a match: confirm it in Admin, or drop it on Update my tab",
+        "Row 8 needs a match: confirm it in Admin, or drop it on Update my tab",
     )
     assert (p.edits, p.changes, p.rebinds) == ((), (), ())
 
@@ -286,14 +286,14 @@ def test_two_rows_on_one_player_both_need_a_match() -> None:
     rows = (*ROWS[:2], replace(ROWS[2], player_id="doe"), *ROWS[3:])
     p = arrange(rows)
     assert p.refusals == (
-        "Row 7 needs a match: confirm it in Admin",
-        "Row 8 needs a match: confirm it in Admin",
+        "Row 7 needs a match: confirm it in Admin, or drop it on Update my tab",
+        "Row 8 needs a match: confirm it in Admin, or drop it on Update my tab",
     )
 
 
 def test_a_row_matched_to_a_player_off_the_roster_needs_a_match() -> None:
     p = arrange(roster=[m for m in ROSTER if m.player_id != "poe"])
-    assert p.refusals == ("Row 10 needs a match: confirm it in Admin",)
+    assert p.refusals == ("Row 10 needs a match: confirm it in Admin, or drop it on Update my tab",)
 
 
 def test_a_named_ir_row_needs_a_match_too() -> None:
@@ -301,7 +301,9 @@ def test_a_named_ir_row_needs_a_match_too() -> None:
         *ROWS,
         tab_row(15, "Ghost, Al", "C", 1_000_000, None, counted=False, status="unmatched"),
     )
-    assert arrange(rows).refusals == ("Row 15 needs a match: confirm it in Admin",)
+    assert arrange(rows).refusals == (
+        "Row 15 needs a match: confirm it in Admin, or drop it on Update my tab",
+    )
 
 
 @pytest.mark.parametrize(
@@ -322,7 +324,7 @@ def test_needs_a_match_comes_before_update_first() -> None:
     rows = (*ROWS[:1], replace(ROWS[1], status="unmatched", player_id=None), *ROWS[2:])
     sync = replace(CLEAN, changes=(Change("drop", "Doe, Jon", 7, None),))
     assert arrange(rows, sync=sync).refusals == (
-        "Row 7 needs a match: confirm it in Admin",
+        "Row 7 needs a match: confirm it in Admin, or drop it on Update my tab",
         "Update your tab first",
     )
 
@@ -423,6 +425,16 @@ def test_a_key_stored_for_another_player_refuses() -> None:
     assert (p.edits, p.changes, p.rebinds) == ((), (), ())
 
 
+def test_a_key_that_was_a_departed_players_refuses_without_a_name() -> None:
+    # A disputed row's entry names nobody: the refusal says what to do, not "read as ".
+    bindings = {**bound(ROWS), row_key("Coe, Cy", "C"): Binding("", "disputed")}
+    p = arrange(bindings=bindings)
+    assert p.refusals == (
+        "row 11's tidied name was another player's row: unbind your tab in Admin and bind it again",
+    )
+    assert (p.edits, p.changes, p.rebinds) == ((), (), ())
+
+
 def test_a_key_stored_for_the_same_player_is_fine() -> None:
     bindings = {row_key("Coe, Cy", "C"): Binding("coe", "confirmed")}
     assert arrange(bindings=bindings).ok
@@ -442,7 +454,7 @@ def test_every_refusal_is_reported_together() -> None:
         salary_exact=amounts,
     )
     assert p.refusals == (
-        "Row 7 needs a match: confirm it in Admin",
+        "Row 7 needs a match: confirm it in Admin, or drop it on Update my tab",
         "Update your tab first",
         "your tab's position or team column isn't recognised",
         "row 6 holds a formula",

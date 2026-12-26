@@ -1,6 +1,7 @@
 # Plan: a dropped player's row never passes its salary to a new player
 
-Status: **approved** (v4.1), 2026-12-25, after quality-mgr's SR-P1 to SR-P4 (17 findings, all accepted; triage in §7).
+Status: **approved** (v4.2), 2026-12-25, after quality-mgr's SR-P1 to SR-P4 (17 findings, all accepted; triage in §7).
+v4.2 adds three rules to §2.1 from the implementation review SR-R1.
 The owner needs no review of plans (2026-11-27); team-lead decides the details below.
 
 The owner's request (2026-12-25, relayed by the operator, `fha-team/docs/relay-2026-12-25-finley-salary.md`): he
@@ -56,6 +57,12 @@ they share a surname (a surname-only row), a whole name, or a stored alias (SR-P
   - An arrange planned before the dispute sees a changed entry (another player, another `how`), so its rebind conflicts
     and nothing is overwritten.
   - Only the app's own write of that key (`bind_written_rows`) or unbinding the tab replaces it.
+  - **Only a check made with a roster just read from Yahoo and a sheet just read saves it** (SR-R1 F3): the automatic check's
+    and a manual confirm's own plan. A page works from the cached roster, which can be older than the row the app has just
+    added; it shows the row as disputed and saves nothing.
+  - **It stops a write that is about to be sent** (SR-R1 F1). In the last check before sending, an arrange compares the
+    current entries of its rows by the rebinds' own rule, and the automatic update runs its dropped-player check again. If
+    either fails, nothing is sent. The check after the write stays, for a change that lands later still.
 - **The way out is Update my tab:** "drop this row" drops it and adds the player at the known cap hit, in a preview from a
   fresh sheet and roster. A row retyped by hand gets the same tick; its cap hit must be known, as for any add.
 - **Other tabs:** the cascade still re-matches a left row by name, as today: the manager keeps that row, the app never
@@ -63,6 +70,8 @@ they share a surname (a surname-only row), a whole name, or a stored alias (SR-P
 - **The stale-row hint blocks the same way, on the owner's tab only** (the row plainly names one player outside the roster, no
   roster name scores 90). It covers a row with no stored entry. On other tabs it stays a hint: a manager's wrong name
   must stay matchable.
+  - On the owner's tab an outdated NHL team doesn't hide it (SR-R1 F2): if nobody by that name is on the row's team, exactly one
+    player outside the roster by that name on any team is enough.
 - One reason from `review_tab` (`ReviewRow.stale: str | None`) serves the page, in place of the suggestions and the
   chooser, and the endpoint. Refusal order: not on the tab, not up for review, shared key, stale, not on the roster.
 
@@ -246,3 +255,13 @@ SR-2 (§2.3, `salary_gaps`) was cleared to build. F1 was reproduced by the revie
 | F1 | High | The existing save would delete a second disputed entry | Accepted: its own save branch, and tests with two disputed rows |
 | F2 | Med. | Tidy's key refusal would print an empty name | Accepted: its own text |
 | F3 | Med. | Unbinding resets the whole tab's confirmations and the consent | Accepted: the preview says so |
+
+### SR-R1 (implementation of SR-2 and SR-1, quality-mgr, 2026-12-25, at `be168e0`): changes needed, 3 findings (2 High, 1 Medium), all accepted
+
+SR-2 has no finding. All three are fixed in SR-F1; the rules are in §2.1.
+
+| # | Sev. | Finding | Triage |
+|---|---|---|---|
+| F1 | High | A dispute recorded after the first guard doesn't stop either automatic writer; after an arrange the row's new key can match a namesake with the old salary | Accepted; realistic harm low (it takes a second fresh check within the same seconds, once F3 is fixed), but the fix is one check before sending in each writer |
+| F2 | High | After unbinding, a full off-roster name with an outdated NHL team gets no hint, so a confirm passes the salary on | Accepted; it needs an unbind and a tap on a wrong suggestion. The owner's tab ignores the team when nobody on it has the name |
+| F3 | Med. | A page with an older cached roster replaces a valid new entry with a permanent dispute | Accepted; reproduced by team-lead. It takes a similar name (a namesake, a surname-only row, the same surname and first letter), not just a shared surname. Only fresh checks save it now |

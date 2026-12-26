@@ -1,8 +1,7 @@
 # Plan: a dropped player's row never passes its salary to a new player
 
-Status: **draft v4**, 2026-12-25, after quality-mgr's SR-P1, SR-P2 and SR-P3 (14 findings, all accepted; triage in §7).
-v4 simplifies §2.1 instead of patching it; SR-P4 re-checks that section only. The owner needs no review of plans
-(2026-11-27); team-lead decides the details below.
+Status: **approved** (v4.1), 2026-12-25, after quality-mgr's SR-P1 to SR-P4 (17 findings, all accepted; triage in §7).
+The owner needs no review of plans (2026-11-27); team-lead decides the details below.
 
 The owner's request (2026-12-25, relayed by the operator, `fha-team/docs/relay-2026-12-25-finley-salary.md`): he
 dropped Ryan Nugent-Hopkins and added Quinn Finley, whose cap hit the app didn't know. Finley now sits in
@@ -45,7 +44,11 @@ they share a surname (a surname-only row), a whole name, or a stored alias (SR-P
     doesn't count as taking the player, and no automatic path writes it (SR-P1 F2): it may have been retyped by hand.
 - **A disputed row's entry is replaced by one that names nobody:** `{"player_id": "", "how": "disputed"}`, in
   `tab_reports`' compare-and-set, only while the entry is still the one read. It takes the place of today's deletion on this
-  tab, and needs no new field or comparison:
+  tab, and needs no new field:
+  - **It is saved by its own branch, before the "is this player bound elsewhere" test** (SR-P4 F1). That test compares
+    player IDs, so a second disputed row would look like the first one's player and lose its entry. Two rows can be
+    disputed on one tab, in one read or in successive ones.
+  - It never becomes a match's `player_id`: `match_tab` asks for a non-empty stored ID before looking at the roster.
   - `""` is on no roster, so the row stays left, also when the old player returns (SR-P3 F2). An undisputed left row whose
     player returns binds again, as today.
   - It proves no drop: `load_row_bindings`, which feeds the automatic guard, leaves it out. If the matching player leaves
@@ -68,13 +71,15 @@ they share a surname (a surname-only row), a whole name, or a stored alias (SR-P
 | Admin, the owner's tab | "Row N looks like another player's, so matching it would bring the old salary along. **Update my tab** drops it and adds the new player." |
 | Admin, another tab | "Row N belonged to a player who isn't on this roster now. Only the tab's manager can fix it, in the sheet." |
 | Update my tab's refusal, a left row in REVIEW | "row N (<name>) may be another player's: tick “drop this row” to add the new player at the known cap hit" |
+| Tidy's refusal, a row whose tidied name is a disputed key | "row N's tidied name was another player's row: unbind your tab in Admin and bind it again" (today it would name nobody) |
 | Tidy's refusal, any unmatched row | "Row N needs a match: confirm it in Admin, or drop it on Update my tab" |
 
 - A hint-only row that the writer calls REVIEW keeps its "drop this row" tick, and its refusal names the tick first.
 - `TabRow.left` carries the flag to the sync planner's message; it changes no edit.
 - **A namesake whose four cells are identical, salary included** (SR-P2 F3): the tick changes no cell, so there is nothing to
-  confirm. The preview says "Row N already holds these values. To match it, unbind your tab in Admin and bind it again", not
-  that writing is off. That forgets the entry and the cascade matches the row. The salary is right either way, and two such
+  confirm. The preview says "Row N already holds these values. To match it, unbind your tab in Admin and bind it again. That
+  forgets every row you confirmed on it and turns off Keep my tab in order: check the matches in Admin, then Tidy again",
+  not that writing is off. A plan with refusals still shows its refusals. The salary is right either way, and two such
   players swapped on one team is too rare for a path of its own.
 - **`confirm_row` also checks the entry:** it writes only if the row's stored entry is still the one the owner's report saw
   (`RowMatch.stored`, absent counts), in the same compare-and-set as the tab binding.
@@ -233,3 +238,11 @@ SR-2 (§2.3, `salary_gaps`) was cleared to build. F1 was reproduced by the revie
 |---|---|---|---|
 | F1 | High | The equal-salary match can approve a stored amount the live sheet no longer has | Accepted: the exception is gone. v3's reason for it, the identical namesake (SR-P2 F3), is a stated case with a recovery that exists today |
 | F2 | High | A disputed row binds again when its old player returns; the arranger can't see the mark | Accepted: the entry names nobody instead of carrying a mark |
+
+### SR-P4 (v4, quality-mgr, 2026-12-25, at `7a8cc4c`): ready with changes, 3 findings (1 High, 2 Medium), all accepted
+
+| # | Sev. | Finding | Triage |
+|---|---|---|---|
+| F1 | High | The existing save would delete a second disputed entry | Accepted: its own save branch, and tests with two disputed rows |
+| F2 | Med. | Tidy's key refusal would print an empty name | Accepted: its own text |
+| F3 | Med. | Unbinding resets the whole tab's confirmations and the consent | Accepted: the preview says so |

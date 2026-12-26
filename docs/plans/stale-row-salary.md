@@ -1,7 +1,8 @@
 # Plan: a dropped player's row never passes its salary to a new player
 
-Status: **draft v3**, 2026-12-25, after quality-mgr's SR-P1 (9 findings) and SR-P2 (3 findings), all accepted; triage in
-§7. SR-P3 re-checks §2.1 only. The owner needs no review of plans (2026-11-27); team-lead decides the details below.
+Status: **draft v4**, 2026-12-25, after quality-mgr's SR-P1, SR-P2 and SR-P3 (14 findings, all accepted; triage in §7).
+v4 simplifies §2.1 instead of patching it; SR-P4 re-checks that section only. The owner needs no review of plans
+(2026-11-27); team-lead decides the details below.
 
 The owner's request (2026-12-25, relayed by the operator, `fha-team/docs/relay-2026-12-25-finley-salary.md`): he
 dropped Ryan Nugent-Hopkins and added Quinn Finley, whose cap hit the app didn't know. Finley now sits in
@@ -38,19 +39,22 @@ they share a surname (a surname-only row), a whole name, or a stored alias (SR-P
 
 - **left:** the row's stored binding names a player who isn't on the tab's roster now. `match_tab` sets
   `RowMatch.left` and keeps the stored entry on the match (`RowMatch.stored`).
-- **The owner's tab** (`team.is_mine`): the cascade and the aliases never match a left row.
+- **The owner's tab** (`team.is_mine`): a left row is never matched, by the cascade, an alias or a confirm. No exception.
   - The cascade says UNMATCHED: the row stays `unmatched`, so it is a drop, as today.
-  - The cascade matches, or says REVIEW or AMBIGUOUS: the row becomes REVIEW with those candidates. It doesn't count as
-    taking the player, and no automatic path writes it (SR-P1 F2): the row may have been retyped by hand.
-  - In that second case the stored entry is also marked **disputed** (`"disputed": true`, in `tab_reports`' compare-and-set,
-    only while the entry is still the one read). A disputed entry still marks the row left, but it no longer proves a drop:
-    `load_row_bindings`, which feeds the automatic guard, leaves it out. So if the matching player leaves too, the
-    automatic check still refuses ("isn't matched to a player who left your roster"), as today's deletion ensures
-    (SR-P2 F1). Any later write of the entry (a confirm, the app's own row, a rebind) replaces it, mark included.
-- **When a match is still allowed on such a row:** only with a player on no other row whose known cap hit (§2.2) is the
-  row's salary, within $1. Then no old salary is passed on. This settles a row retyped by hand and a namesake with the same
-  salary (SR-P2 F3). Admin offers just those players; the endpoint checks the same list (`ReviewRow.allowed`).
-- **Otherwise the owner uses Update my tab:** "drop this row" drops it and adds the player at the known cap hit, in a preview.
+  - The cascade matches, or says REVIEW or AMBIGUOUS: the row is **disputed**. It becomes REVIEW with those candidates,
+    doesn't count as taking the player, and no automatic path writes it (SR-P1 F2): it may have been retyped by hand.
+- **A disputed row's entry is replaced by one that names nobody:** `{"player_id": "", "how": "disputed"}`, in
+  `tab_reports`' compare-and-set, only while the entry is still the one read. It takes the place of today's deletion on this
+  tab, and needs no new field or comparison:
+  - `""` is on no roster, so the row stays left, also when the old player returns (SR-P3 F2). An undisputed left row whose
+    player returns binds again, as today.
+  - It proves no drop: `load_row_bindings`, which feeds the automatic guard, leaves it out. If the matching player leaves
+    too, the automatic check still refuses (SR-P2 F1).
+  - An arrange planned before the dispute sees a changed entry (another player, another `how`), so its rebind conflicts
+    and nothing is overwritten.
+  - Only the app's own write of that key (`bind_written_rows`) or unbinding the tab replaces it.
+- **The way out is Update my tab:** "drop this row" drops it and adds the player at the known cap hit, in a preview from a
+  fresh sheet and roster. A row retyped by hand gets the same tick; its cap hit must be known, as for any add.
 - **Other tabs:** the cascade still re-matches a left row by name, as today: the manager keeps that row, the app never
   writes it. A left row the cascade can't match refuses a confirm.
 - **The stale-row hint blocks the same way, on the owner's tab only** (the row plainly names one player outside the roster, no
@@ -61,20 +65,23 @@ they share a surname (a surname-only row), a whole name, or a stored alias (SR-P
 
 | Where | Text |
 |---|---|
-| Admin, the owner's tab | "Row N looks like another player's, so matching it would bring the old salary along. **Update my tab** drops it and adds the new player. If the salary on the row is already right, set the same cap hit under Cap hit edit and the match is offered here." |
+| Admin, the owner's tab | "Row N looks like another player's, so matching it would bring the old salary along. **Update my tab** drops it and adds the new player." |
 | Admin, another tab | "Row N belonged to a player who isn't on this roster now. Only the tab's manager can fix it, in the sheet." |
-| Update my tab's refusal, a left row in REVIEW | "row N (<name>) belonged to a player who left your roster: tick “drop this row”" |
+| Update my tab's refusal, a left row in REVIEW | "row N (<name>) may be another player's: tick “drop this row” to add the new player at the known cap hit" |
 | Tidy's refusal, any unmatched row | "Row N needs a match: confirm it in Admin, or drop it on Update my tab" |
 
 - A hint-only row that the writer calls REVIEW keeps its "drop this row" tick, and its refusal names the tick first.
 - `TabRow.left` carries the flag to the sync planner's message; it changes no edit.
-- A preview whose changes need no cell edit (a namesake with identical cells) says "The row already holds these values:
-  match it in Admin", not that writing is off.
+- **A namesake whose four cells are identical, salary included** (SR-P2 F3): the tick changes no cell, so there is nothing to
+  confirm. The preview says "Row N already holds these values. To match it, unbind your tab in Admin and bind it again", not
+  that writing is off. That forgets the entry and the cascade matches the row. The salary is right either way, and two such
+  players swapped on one team is too rare for a path of its own.
 - **`confirm_row` also checks the entry:** it writes only if the row's stored entry is still the one the owner's report saw
   (`RowMatch.stored`, absent counts), in the same compare-and-set as the tab binding.
 
 Known limits: unbinding a tab forgets its row entries, as it must (they belong to the old roster). After that the hint
-still covers a full name nobody on the roster has, but a row the cascade matches (surname, namesake, alias) has no evidence left; §2.2 shows it if the cap hit is known.
+still covers a full name nobody on the roster has, but a row the cascade matches (surname, namesake, alias) has no
+evidence left; §2.2 shows it if the cap hit is known.
 
 ### 2.2 A salary that disagrees with the known cap hit is shown (SR-3, SR-4)
 
@@ -170,11 +177,12 @@ Every phase edits the SPEC sentences it makes wrong, in its own commit.
    `sheet_arrange.py` (message), `routes/admin.py`, `admin.html`. The regression test plays the whole story: skip, confirm
    refused with nothing stored, cap hit set, next check drops the old row and adds the new player at the known cap hit.
    Also: a surname, a namesake with another Yahoo ID and an alias are not matched on the owner's tab; F2's retyped row is
-   never written automatically, also after the matching player leaves (the disputed entry); the tick resolves it; an equal
-   known cap hit opens the confirm, a different or unknown one doesn't; a namesake with identical cells is matched in Admin; another tab still re-matches by name and refuses an unmatched left
-   row; a returned player's row binds again; a plain typo row still confirms; a changed entry stops a confirm. Tests that
-   change: `test_admin.py` hint page and confirm forms, `test_sheet_auto.py:564` "suppressed save": its entry is now disputed, not
-   deleted, and **its no-write and `unidentified_drop` assertions stay**. `test_league_sheet_service.py`'s re-match tests use another tab and stay. SPEC §4a (review
+   never written automatically, also after the matching player leaves; the tick resolves it; a returned player gets an
+   undisputed row back but never a disputed one; a dispute recorded while an arrange runs is not overwritten; a namesake with
+   identical cells gets the preview's text, and unbinding and binding matches it; another tab still re-matches by name and refuses an unmatched left
+   row; a plain typo row still confirms; a changed entry stops a confirm. Tests that
+   change: `test_admin.py` hint page and confirm forms, `test_sheet_auto.py:564` "suppressed save": its entry now names nobody instead of
+   being deleted, and **its no-write and `unidentified_drop` assertions stay**. `test_league_sheet_service.py`'s re-match tests use another tab and stay. SPEC §4a (review
    refusals, Tidy's message), §6 (automatic match, which rows, the hint).
 3. **SR-3, the preview.** `prepare_update`/`write_update(priced=)`, digest, the Update page and confirm; SPEC §4a, §7. Tests:
    a changed override or sheet between preview and confirm; a rejected confirm keeps the ticks; a lost answer; an automatic
@@ -186,7 +194,7 @@ Every phase edits the SPEC sentences it makes wrong, in its own commit.
    attempt, the TTL, the switch off.
 6. **SR-6, the manual log.** §2.5; SPEC §4a, §7; the DECISIONS entry for the whole plan.
 
-Stored additions, both optional: `disputed` on a row entry and `changes` on an `unknown` log entry. No migration. A preview opened before the deploy
+Stored additions: a row entry may name nobody (`disputed`), and an `unknown` log entry may hold `changes`. No migration. A preview opened before the deploy
 is refused once by its digest.
 
 ## 6. Open questions
@@ -218,3 +226,10 @@ SR-2 (§2.3, `salary_gaps`) was cleared to build. F1 was reproduced by the revie
 | F1 | High | A kept entry the cascade contradicted can prove an automatic drop once the matching player leaves | Accepted: the entry is marked disputed; it blocks the match but proves no drop |
 | F2 | Med. | "Write the full name" keeps the old salary; Tidy's text misses a hint-only row | Accepted: that advice is gone; Tidy names both routes for every unmatched row |
 | F3 | Med. | A namesake with identical cells has no way out (no edits, no confirm) | Accepted, by a narrower rule: a match is allowed when the known cap hit equals the row's salary |
+
+### SR-P3 (v3, quality-mgr, 2026-12-25, at `e4409a1`): not ready, 2 findings (both High), both accepted by removing the cause
+
+| # | Sev. | Finding | Triage |
+|---|---|---|---|
+| F1 | High | The equal-salary match can approve a stored amount the live sheet no longer has | Accepted: the exception is gone. v3's reason for it, the identical namesake (SR-P2 F3), is a stated case with a recovery that exists today |
+| F2 | High | A disputed row binds again when its old player returns; the arranger can't see the mark | Accepted: the entry names nobody instead of carrying a mark |

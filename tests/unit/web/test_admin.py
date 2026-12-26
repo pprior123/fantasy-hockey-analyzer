@@ -586,6 +586,38 @@ def test_on_another_tab_a_hinted_row_confirms_and_a_left_one_is_refused() -> Non
     assert post(c, "/admin/sheet/confirm", data=form)["kind"] == "ok"
 
 
+def test_an_unbound_row_naming_a_traded_player_is_refused_on_the_owners_tab_only() -> None:
+    """SR-R1 F2: unbinding forgot the row's entry, and its team cell is out of date."""
+    svc = make_services()
+    c = client(svc)
+    assert FREE[0].nhl_team == "Mon"
+    position = FREE[0].display_position.split(",")[0]
+    old = s.Player(FREE[0].name, position, "TOR", 5_125_000)
+    upload_sheet(
+        c,
+        to_xlsx(s.grid(sheet_tab("Pinecone", TEAM1, [old]), sheet_tab("Maple", TEAM2, [old]))),
+    )
+    post(c, "/admin/bind", data={"tab": "Pinecone", "team_key": TEAM1.team_key})
+    post(c, "/admin/bind", data={"tab": "Maple", "team_key": TEAM2.team_key})
+    key = row_key(old.name, position)
+    forms = {
+        tab: {"tab": tab, "key": key, "player_id": team.roster[-1].player.player_id}
+        for tab, team in (("Pinecone", TEAM1), ("Maple", TEAM2))
+    }
+    c.get("/admin")  # the page's own automatic matches are stored here
+    before = asyncio.run(stored_rows(svc.repo))
+    assert key not in before["Pinecone"]
+
+    refused = post(c, "/admin/sheet/confirm", data=forms["Pinecone"])
+    assert refused["kind"] == "error"
+    assert "looks like another player's, so matching it would bring the old" in refused["text"]
+    assert asyncio.run(stored_rows(svc.repo)) == before
+
+    assert post(c, "/admin/sheet/confirm", data=forms["Maple"])["kind"] == "ok"
+    picked = forms["Maple"]["player_id"]
+    assert asyncio.run(stored_rows(svc.repo))["Maple"][key]["player_id"] == picked
+
+
 def test_a_confirm_is_refused_when_the_rows_entry_changed_since_the_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

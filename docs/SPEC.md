@@ -309,8 +309,10 @@ old can settle the check without Google. An older stored sheet or an expired
 write attempt requires a fresh read. A clean plan needs edits, no refusals,
 and a distinct stored row binding for every drop that identifies a player
 who left the roster. The final plan, saved generation, switch and unresolved
-attempts are checked before a batch is sent. The batch must start within 35
-seconds of the follow-up request.
+attempts are checked before a batch is sent. The last check before sending
+reads the drops' row bindings again: if one no longer identifies a player who
+left (the row became disputed, §6), nothing is sent. The batch must start
+within 35 seconds of the follow-up request.
 
 Both paths record each attempt before sending it and retain the record when
 its outcome is uncertain. The automatic path skips while an earlier result
@@ -372,8 +374,12 @@ nothing and says so ("Nothing to write: ... is already in order"). The
 read-back checks that every edited cell holds its new value, each written
 salary exactly, PAYROLL unchanged, and that re-planning finds nothing to do.
 Row bindings whose key changes (a tidied name or position) move with their
-rows, all or none, by one compare-and-set, only after the read-back passes; if
-another binding changed during the write, nothing is overwritten and the
+rows, all or none, by one compare-and-set, only after the read-back passes. The
+last check before sending applies the same test to the bindings as they are
+then: if a row's or the tab's binding changed since the plan, so that the move
+would conflict, nothing is sent ("the tab or your roster changed since the
+preview"; the automatic check logs "the tab or your roster changed during the
+update"). If one changes after that check, nothing is overwritten and the
 result says the cells were written but the ordering isn't verified ("Open Tidy
 my tab again").
 
@@ -408,17 +414,18 @@ from its own fresh read and writes if the plan is clean, or logs a skip with
 the reason. So a check that reaches the arrange's planning costs two Google
 reads, normally three when it writes (the read-back); one whose first fresh
 plan has update refusals ends on that read. The flag, the switch, the saved
-generation, the unresolved attempts and consent are checked again before the
-batch is sent; a withdrawal stops it, logged as "Keep my tab in order was
-switched off or no longer holds for your tab" or, when its generation bump is
-seen first, as "the tab changed since it was read". A withdrawal that commits
-after that final consent check can't stop that one batch, which may reach
-Google after "off" has succeeded; the batch only reorders and tidies, and the
-next check arranges nothing (an update it has work for is still written).
-After a roster change the order comes back at the next check with no update
-work, so frequent changes can delay it. A stored copy from an `.xlsx` upload
-has no Google tab IDs: the check then reads afresh when the other identities
-hold, while Admin shows "on hold" until a live read replaces the copy.
+generation, the unresolved attempts, the rows' bindings and consent (read last)
+are checked again before the batch is sent; a withdrawal stops it, logged as
+"Keep my tab in order was switched off or no longer holds for your tab" or,
+when its generation bump is seen first, as "the tab changed since it was read".
+A withdrawal that commits after that final consent check can't stop that one
+batch, which may reach Google after "off" has succeeded; the batch only
+reorders and tidies, and the next check arranges nothing (an update it has work
+for is still written). After a roster change the order comes back at the next
+check with no update work, so frequent changes can delay it. A stored copy from
+an `.xlsx` upload has no Google tab IDs: the check then reads afresh when the
+other identities hold, while Admin shows "on hold" until a live read replaces
+the copy.
 
 The banner says "Ordered your tab: N rows moved (C cells)", "Tidied your tab
 (C cells)" when no player's row changed, or the reason; Admin's log marks the
@@ -700,10 +707,14 @@ its salary is the old player's. If the cascade finds nobody, it is a dropped
 player's row. If it finds someone, the row is **disputed** (it may have been
 retyped by hand): it awaits review, takes no player, and its binding is replaced
 by one that names nobody, so it stays left even if the old player returns, and it
-never proves an automatic drop. The way out is "drop this row" on Update my tab.
-An undisputed left row whose player returns is his again. On the other tabs a
-left row is matched by name again, as its manager keeps it. Unbinding a tab
-forgets its row bindings, and with them which rows are left.
+never proves an automatic drop. Only a check made with a roster just read from
+Yahoo and a sheet just read replaces it (the automatic check's and a manual
+confirm's own plan): a page's cached roster can be older than a row the app has
+just added, so a page shows the row as disputed and saves nothing. The way out
+is "drop this row" on Update my tab. An undisputed left row whose player
+returns is his again. On the other tabs a left row is matched by name again, as
+its manager keeps it. Unbinding a tab forgets its row bindings, and with them
+which rows are left.
 
 League-sheet rows are matched **only against the bound Yahoo team's roster**
 (~27 candidates), which makes surname-only entries ("Andersen") and typos
@@ -774,8 +785,11 @@ rank.
 - **The stale-row hint.** When no roster player's name scores 90 or more, an
   exact or normalized name lookup over the other teams' rosters, then the
   available players (the bound roster excluded, each player once), may find
-  exactly one player (on the row's NHL team when it's known): "Looks like
-  **Bob Smith** (TOR), on **Team X**: a stale row" (or "available in Yahoo").
+  exactly one player: "Looks like **Bob Smith** (TOR), on **Team X**: a stale
+  row" (or "available in Yahoo"). When the row's NHL team is known, he must be
+  on it. On the owner's tab, if nobody by that name is on that team, exactly
+  one player by that name is enough, whatever his team (or if he has none),
+  since the sheet's team may be out of date.
   Never a binding; zero or several hits give none. On the owner's tab it also
   blocks a match (above); on the others it is a hint only, since a manager's
   wrong name must stay matchable.

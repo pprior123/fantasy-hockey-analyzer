@@ -204,23 +204,32 @@ def stale_hint(
     others: Sequence[Outside],
     roster_best_name: float,
     aliases: Aliases = NO_ALIASES,
+    *,
+    any_team: bool = False,
 ) -> Outside | None:
     """The one player outside the roster the row names, if no roster name scores ``HINT_GATE``.
 
     Exact or normalized names only (nicknames, accents, aliases as in ``match``). When the
-    row's team is known, only players on that canonical team count. Zero or several hits
-    (by player ID) give None: the hint must be plain.
+    row's team is known, only players on that canonical team count; with ``any_team``
+    (the owner's tab: a sheet's team cell goes out of date), if nobody on it has the name,
+    every player with the name counts. Zero or several hits (by player ID) give None: the
+    hint must be plain.
     """
     if roster_best_name >= HINT_GATE:
         return None
     keys = frozenset().union(*(name_keys(n) for n in _names(query, aliases)))
     team = canonical_team(query.team)
-    hits: dict[str, Outside] = {}
+    named: dict[str, Outside] = {}
     for o in others:
-        if keys & name_keys(o.candidate.name) and (
-            team is None or canonical_team(o.candidate.team) == team
-        ):
-            hits.setdefault(o.candidate.player_id, o)
+        if keys & name_keys(o.candidate.name):
+            named.setdefault(o.candidate.player_id, o)
+    hits = {
+        pid: o
+        for pid, o in named.items()
+        if team is None or canonical_team(o.candidate.team) == team
+    }
+    if any_team and not hits:
+        hits = named
     if len(hits) != 1:
         return None
     [hit] = hits.values()

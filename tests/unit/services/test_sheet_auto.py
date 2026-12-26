@@ -12,7 +12,7 @@ import respx
 from fha.domain.matcher import NO_ALIASES
 from fha.services import sheet_auto
 from fha.services.free_agents import row_key, set_aav_override
-from fha.services.league_sheet import bind_tab, read_league_sheet, tab_reports
+from fha.services.league_sheet import TAB_BINDINGS, bind_tab, read_league_sheet, tab_reports
 from fha.services.refresh import CACHE, Cached, RefreshService, save_cached
 from fha.services.sheet_auto import (
     AUTO_LOG,
@@ -36,7 +36,7 @@ from fha.sources.yahoo.source import HttpYahooSource
 from fha.storage.memory import InMemoryRepository
 from fha.storage.repository import RepositoryError
 from tests.unit.league_sheet import sheets as s
-from tests.unit.services.repos import put_rows, stored_rows
+from tests.unit.services.repos import BeforeLastCheck, put_rows, stored_rows
 from tests.unit.services.test_league_sheet_service import ONE, TAB_ONE, TAB_TWO, TWO, yplayer
 from tests.unit.services.test_refresh import T0, FakeClock
 from tests.unit.services.test_sheet_update_service import BEFORE, LOST, Reads, live, snapshot
@@ -561,6 +561,30 @@ async def test_a_binding_removed_during_the_final_read_blocks_the_drop() -> None
     assert writer.writes == []
 
 
+async def test_the_eligibility_check_is_the_automatic_updates_last_read() -> None:
+    """The switch goes off while the last check reads the rows' entries again."""
+    app = await setup()
+    real = app.repo.get
+    handed_over = False
+
+    async def hand_over() -> None:
+        nonlocal handed_over
+        handed_over = True
+
+    async def get(collection: str, doc_id: str) -> Any:
+        doc = await real(collection, doc_id)
+        if handed_over and doc_id == TAB_BINDINGS:
+            await set_enabled(app.repo, False)
+        return doc
+
+    app.repo.get = get  # type: ignore[method-assign]
+    writer = BeforeLastCheck(hand_over)
+    result = await app.run(Sheet(OLD, OLD), writer)
+    assert result is not None
+    assert (result.outcome, result.code) == ("skipped", "switched_off")
+    assert writer.writes == []
+
+
 async def test_a_disputed_row_whose_matching_player_leaves_is_an_unidentified_drop() -> None:
     """Ada's row key holds 99 (left the roster) and Ada is bound at another key: her row
     is disputed, so 99's entry is replaced by one that names nobody (plan
@@ -568,7 +592,7 @@ async def test_a_disputed_row_whose_matching_player_leaves_is_an_unidentified_dr
     refused."""
     knight = row_key("Ada Knight", "C")
     app = await setup(bindings={row_key("Zed Nobody", "C"): "98", knight: "99", "elsewhere|F": "1"})
-    await tab_reports(app.repo, OLD, [ONE, TWO], NO_ALIASES)
+    await tab_reports(app.repo, OLD, [ONE, TWO], NO_ALIASES, save_disputes=True)
     assert (await stored_rows(app.repo))["Pinecone"][knight] == {"player_id": "", "how": "disputed"}
     app.yahoo_now(replace(ONE, roster=ONE.roster[1:]), TWO)
     writer = FakeLeagueSheetWriter()

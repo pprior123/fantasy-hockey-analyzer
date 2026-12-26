@@ -13,7 +13,9 @@ player is in (§0.1); every entry point checks the flag, not this module.
 then reads the tab back (exact salaries; a re-plan with the rebinds applied in
 memory, by a match that persists nothing) and only then moves the rebinds'
 bindings, all or none, by a compare-and-set that also checks every final key
-(§0.6, §0.9). That update always runs, even with no rebinds.
+(§0.6, §0.9). That update always runs, even with no rebinds. The last check before
+sending asks the same of the entries as they are then: if the rebinds would conflict,
+nothing is sent (plan stale-row-salary §2.1).
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from fha.services.league_sheet import (
     match_reports,
     move_row_bindings,
     read_league_sheet,
+    rebinds_hold,
     unsaved_tab_reports,
 )
 from fha.services.sheet_update import (
@@ -186,7 +189,8 @@ async def write_arrange(
     is the last word before the rebinds are persisted: a code leaves them unsaved
     and is the result's code (written, the cells verified). ``also`` changes the
     bindings document in the rebinds' own update (consent), so it lands only on a
-    full success. The entry points check ``ARRANGE_ENABLED``; this function
+    full success. ``before_post`` stays the last read before the send: the check of the
+    rows' entries runs just before it. The entry points check ``ARRANGE_ENABLED``; this function
     doesn't."""
     try:
         update = await prepare_arrange(repo, clock, source, snapshot)
@@ -293,8 +297,27 @@ async def write_arrange(
             exact=True,
         )
 
+    async def last_check() -> str | None:
+        # An entry changed since the plan (a dispute, a confirm of another player): the
+        # rebinds would conflict after the write, so don't send it.
+        try:
+            held = await rebinds_hold(
+                repo,
+                tab.name,
+                plan.rebinds,
+                update.bindings,
+                update.hows,
+                update.sync.binding,
+                update.finals,
+            )
+        except RepositoryError:
+            return "storage_failed"
+        if not held:
+            return "tab_changed"
+        return None if before_post is None else await before_post()
+
     journal = WriteJournal(repo, by, "arrange")
-    return await journaled_write(journal, clock, written, before_post, send, gen0=update.gen)
+    return await journaled_write(journal, clock, written, last_check, send, gen0=update.gen)
 
 
 def _unverified(written: int, why: str) -> WriteResult:

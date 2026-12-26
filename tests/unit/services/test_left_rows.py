@@ -18,15 +18,26 @@ from fha.services.league_sheet import (
     confirm_row,
     load_row_bindings,
     match_tab,
+    read_league_sheet,
     rostered_salaries,
     tab_reports,
 )
-from fha.services.sheet_update import WriteJournal, build_update, prepare_update, write_update
+from fha.services.league_view import load_salaries
+from fha.services.sheet_auto import REASONS
+from fha.services.sheet_update import (
+    WRITE_ATTEMPTS,
+    WriteJournal,
+    build_update,
+    prepare_update,
+    write_update,
+)
+from fha.sources.league_sheet.models import LeagueSheetError
 from fha.sources.league_sheet.writer import FakeLeagueSheetWriter
 from fha.sources.yahoo.models import RosterEntry, Team
 from fha.storage.memory import InMemoryRepository
 from tests.unit.league_sheet import sheets as s
 from tests.unit.services.repos import (
+    BeforeLastCheck,
     CountingRepository,
     confirm,
     current_binding,
@@ -36,7 +47,8 @@ from tests.unit.services.repos import (
 from tests.unit.services.test_league_sheet_service import ONE, TAB_ONE, TAB_TWO, TWO, yplayer
 from tests.unit.services.test_sheet_arrange_service import SYNCED
 from tests.unit.services.test_sheet_arrange_write import ARRANGED, OLD_KEY, arrange, planned_repo
-from tests.unit.services.test_sheet_auto import OLD_TAB, Sheet, setup
+from tests.unit.services.test_sheet_auto import OLD, OLD_TAB, Sheet, setup
+from tests.unit.services.test_sheet_auto_arrange import consented, run
 from tests.unit.services.test_sheet_update_service import (
     Clock,
     Reads,
@@ -66,9 +78,15 @@ async def left_repo(rows: dict[str, Any], repo: Any = None) -> Any:
 
 
 async def report_of(
-    repo: Any, sheet: Any, teams: Any = (ONE, TWO), aliases: Aliases = NO_ALIASES
+    repo: Any,
+    sheet: Any,
+    teams: Any = (ONE, TWO),
+    aliases: Aliases = NO_ALIASES,
+    *,
+    fresh: bool = True,
 ) -> TabReport:
-    [mine, _] = await tab_reports(repo, sheet, teams, aliases)
+    """The owner's tab's report, by default as a check with a fresh roster and sheet makes it."""
+    [mine, _] = await tab_reports(repo, sheet, teams, aliases, save_disputes=fresh)
     return mine
 
 
@@ -227,7 +245,63 @@ async def test_another_tabs_left_row_is_matched_by_name_and_its_entry_replaced()
     assert (await stored_rows(repo))["Maple"][key]["player_id"] == "11"
 
 
+# ---------------------------------------------------------------- who saves a dispute
+
+
+async def test_a_page_with_an_older_roster_leaves_the_apps_new_row_alone() -> None:
+    """The app has just written player 2's row; the page's cached roster still has the
+    namesake he replaced (SR-R1 F3)."""
+    key = row_key("Andersen, Frederik", "G")
+    written = {"player_id": "2", "how": "written"}
+    repo = await left_repo({key: written})
+    sheet = pinecone(
+        s.Player("Andersen, Frederik", "G", "Car", 3_400_000),
+        s.Player("Ada Knight", "C", "TBL", 5_000_000),
+    )
+    await read_league_sheet(repo, Reads(sheet), Clock())
+    namesake = RosterEntry(yplayer("22", "Frederik Andersen", "Car", "G"), "G")
+    older = replace(ONE, roster=(ONE.roster[0], namesake, *ONE.roster[2:]))
+
+    _, [mine, _] = await load_salaries(repo, await snapshot((older, TWO)))
+    assert row_of(mine, key).disputed  # still withheld from the namesake
+    assert row_of(mine, key).player_id is None
+    bound = await pine(repo)
+    assert bound[key] == written
+    assert bound[ADA]["player_id"] == "1"  # another automatic match is saved as before
+
+    m = row_of(await report_of(repo, sheet), key)
+    assert (m.player_id, m.how, m.disputed) == ("2", "written", False)
+
+
+async def test_a_preview_saves_no_dispute_and_the_confirms_own_plan_does() -> None:
+    repo = await left_repo({ADA: GONE})
+    sheet, snap, writer = pinecone(TWO_ROWS[ADA]), await snapshot(), FakeLeagueSheetWriter()
+    update = await prepare_update(repo, snap, sheet)
+    assert [r.status for r in update.rows] == ["review"]
+    assert await pine(repo) == {ADA: GONE}
+    result = await write_update(repo, Clock(), Reads(sheet), writer, snap, update.digest)
+    assert (result.kind, writer.writes) == ("refused", [])
+    assert await pine(repo) == {ADA: DISPUTED}
+
+
 # ---------------------------------------------------------------- automatic writes
+
+
+async def test_the_automatic_check_saves_a_dispute_from_its_fresh_read_only() -> None:
+    app = await setup(RETYPED, bindings={RETYPED_KEY: "99", row_key("Zed Nobody", "C"): "98"})
+    unreadable = Sheet(LeagueSheetError("HTTP 503"))
+    result = await app.run(unreadable, FakeLeagueSheetWriter())
+    assert result is not None
+    assert (result.code, unreadable.calls) == ("sheet_unreadable", 1)  # it saw the stored sheet
+    assert (await pine(app.repo))[RETYPED_KEY]["player_id"] == "99"
+
+    app.clock.t += 60
+    await app.save_generation()
+    fresh = Sheet(RETYPED)
+    result = await app.run(fresh, FakeLeagueSheetWriter())
+    assert result is not None
+    assert (result.code, fresh.calls) == ("refusal", 1)  # refused before the write's own read
+    assert (await pine(app.repo))[RETYPED_KEY] == DISPUTED
 
 
 RETYPED = live(
@@ -247,7 +321,7 @@ RETYPED_KEY = row_key("Oetterger", "G")
 @pytest.mark.parametrize("matching", ["on the roster", "left too"])
 async def test_a_retyped_row_is_never_written_automatically(matching: str) -> None:
     app = await setup(RETYPED, bindings={RETYPED_KEY: "99", row_key("Zed Nobody", "C"): "98"})
-    await tab_reports(app.repo, RETYPED, [ONE, TWO], NO_ALIASES)
+    await tab_reports(app.repo, RETYPED, [ONE, TWO], NO_ALIASES, save_disputes=True)
     assert (await stored_rows(app.repo))["Pinecone"][RETYPED_KEY] == DISPUTED
     gone = ("3",) if matching == "left too" else ()
     roster = tuple(e for e in ONE.roster if e.player.player_id not in gone)
@@ -282,23 +356,72 @@ async def test_the_tick_drops_a_disputed_row_and_adds_the_player_at_the_known_ca
 # ---------------------------------------------------------------- races
 
 
-async def test_a_dispute_recorded_while_an_arrange_runs_is_not_overwritten() -> None:
-    """A page with another roster (player 2 left, a namesake joined) finds the row the
-    arrange is moving disputed; the arrange's rebind must not name player 2 again."""
-    repo = await planned_repo()
-    assert (await pine(repo))[OLD_KEY]["player_id"] == "2"
+async def dispute_andersen(repo: Any) -> None:
+    """Another fresh check, with player 2 gone and a namesake on the roster, finds the row
+    the arrange is moving disputed."""
     namesake = RosterEntry(yplayer("22", "Frederik Andersen", "Car", "G"), "G")
     other: Team = replace(ONE, roster=(ONE.roster[0], namesake, *ONE.roster[2:]))
+    await tab_reports(repo, live(SYNCED, TAB_TWO), (other, TWO), NO_ALIASES, save_disputes=True)
 
-    async def page() -> None:
-        await tab_reports(repo, live(SYNCED, TAB_TWO), (other, TWO), NO_ALIASES)
+
+async def test_a_dispute_recorded_before_an_arranges_last_check_sends_nothing() -> None:
+    repo = await planned_repo()
+    writer = BeforeLastCheck(lambda: dispute_andersen(repo))
+    result, _, _ = await arrange(live(SYNCED, TAB_TWO), repo=repo, writer=writer)
+    assert (result.kind, result.code, result.applied) == ("refused", "tab_changed", "no")
+    assert writer.writes == []
+    assert (await pine(repo))[OLD_KEY] == DISPUTED
+    assert await repo.all(WRITE_ATTEMPTS) == {}
+
+
+async def test_a_dispute_recorded_before_the_automatic_arranges_last_check_sends_nothing() -> None:
+    app = await consented()
+    writer = BeforeLastCheck(lambda: dispute_andersen(app.repo))
+    synced = live(SYNCED, TAB_TWO)
+    result = await run(app, Sheet(synced, synced), writer)
+    assert result is not None
+    assert (result.kind, result.outcome, result.code) == ("arrange", "skipped", "tab_changed")
+    assert result.reason == REASONS["tab_changed"]
+    assert writer.writes == []
+    assert (await pine(app.repo))[OLD_KEY] == DISPUTED
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
+
+
+async def test_a_dispute_recorded_after_an_arranges_last_check_is_not_overwritten() -> None:
+    """``before_post`` is the last read before sending, so this lands after the check of
+    the rows' entries; the arrange's rebind must not name player 2 again."""
+    repo = await planned_repo()
+    assert (await pine(repo))[OLD_KEY]["player_id"] == "2"
+
+    async def another_check() -> None:
+        await dispute_andersen(repo)
 
     result, writer, _ = await arrange(
-        live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, before_post=page
+        live(SYNCED, TAB_TWO), live(ARRANGED, TAB_TWO), repo=repo, before_post=another_check
     )
     assert (result.kind, result.code) == ("written", "ordering_unverified")
     assert len(writer.writes) == 1
     assert (await pine(repo))[OLD_KEY] == DISPUTED
+
+
+async def test_a_dispute_recorded_before_the_automatic_updates_last_check_sends_nothing() -> None:
+    """Zed's row proved a drop in the first guard; another fresh check then finds a Zed
+    Nobody on the roster."""
+    app = await setup()
+    zed = row_key("Zed Nobody", "C")
+    joined = replace(ONE, roster=(*ONE.roster, RosterEntry(yplayer("97", "Zed Nobody"), "BN")))
+
+    async def dispute() -> None:
+        await tab_reports(app.repo, OLD, (joined, TWO), NO_ALIASES, save_disputes=True)
+
+    writer = BeforeLastCheck(dispute)
+    result = await app.run(Sheet(OLD, OLD), writer)
+    assert result is not None
+    assert (result.outcome, result.code) == ("skipped", "unidentified_drop")
+    assert "row 10 isn't matched to a player who left your roster" in result.reason
+    assert writer.writes == []
+    assert (await pine(app.repo))[zed] == DISPUTED
+    assert await app.repo.all(WRITE_ATTEMPTS) == {}
 
 
 @pytest.mark.parametrize("seen", [None, entry("88")], ids=["it had none", "another entry"])

@@ -347,6 +347,12 @@ def test_the_hint_alone_blocks_a_match_only_on_the_owners_tab() -> None:
     assert _stale_of(hinted, False, {}) is None
 
 
+def test_an_outdated_nhl_team_hides_the_hint_only_on_another_tab() -> None:
+    traded = row(7, "Bob Stone", "D", "MTL")  # Bob plays for BOS now
+    assert _stale_of(traded, True, {}) == OWNERS
+    assert _stale_of(traded, False, {}) is None
+
+
 def test_a_disputed_row_is_stale_though_a_roster_name_fits() -> None:
     entries = {"john smith|F": {"player_id": "99", "how": "written"}}
     assert _stale_of(row(7, "John Smith", "LW"), True, entries) == OWNERS

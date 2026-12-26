@@ -14,7 +14,8 @@ binds a row or is stored; the owner confirms a pick through ``/admin/sheet/confi
   confirm endpoint refuses and the page says so by row numbers.
 - ``ReviewRow.stale`` is why a departed player's row can't be confirmed (plan
   stale-row-salary §2.1): its stored entry names someone off the roster or, on the
-  owner's tab only, the hint names one. The page and the endpoint share it.
+  owner's tab only, the hint names one (there whatever NHL team the row gives, if nobody
+  on that team has the name). The page and the endpoint share it.
 - ``unknown_teams`` and ``hidden_note`` keep a row the page doesn't list out of
   the warning and the badge: its cells are never shown (SPEC §4a).
 - ``review_tab`` decorates one report: each review row's suggestions (ranked after
@@ -178,7 +179,7 @@ def review_tab(
         found = suggest(query, roster, taken, aliases)
         if others is None:
             others = outside(snapshot, team)
-        hint = stale_hint(query, others, found.best_name, aliases)
+        hint = stale_hint(query, others, found.best_name, aliases, any_team=team.is_mine)
         reviews[m.row.row] = ReviewRow(
             m, found.top, hint, shared_key(report, m.key), _stale(m, hint, team.is_mine)
         )

@@ -479,7 +479,12 @@ def _contested(player: Player) -> MatchResult:
 
 
 async def tab_reports(
-    repo: Repository, sheet: ParsedSheet, teams: Sequence[Team], aliases: Aliases
+    repo: Repository,
+    sheet: ParsedSheet,
+    teams: Sequence[Team],
+    aliases: Aliases,
+    *,
+    save_disputes: bool = False,
 ) -> list[TabReport]:
     """Every tab's report; new automatic row matches are persisted (bind once).
 
@@ -496,7 +501,9 @@ async def tab_reports(
 
     A disputed row's entry (the owner's tab) becomes ``DISPUTED``, which names nobody,
     under the same conditions. That save has no "bound elsewhere" test: several rows
-    of a tab may be disputed."""
+    of a tab may be disputed. Only with ``save_disputes``, for a caller that has just read
+    both the roster and the sheet: a page's cached roster can be older than a row the app
+    has just added. Without it the report still says disputed and nothing is saved."""
     snapshot = await load_bindings(repo)
     reports = match_reports(
         sheet, teams, aliases, snapshot.tabs, snapshot.rows, tab_revs=snapshot.tab_rev
@@ -510,7 +517,7 @@ async def tab_reports(
         for m in report.rows:
             seen = bound.get(m.key)
             if m.disputed:
-                if seen != DISPUTED:
+                if save_disputes and seen != DISPUTED:
                     new[(report.tab.name, m.key)] = (seen, dict(DISPUTED))
             elif m.player_id is not None and (seen or {}).get("player_id") != m.player_id:
                 new[(report.tab.name, m.key)] = (seen, {"player_id": m.player_id, "how": m.how})
@@ -649,6 +656,62 @@ async def bind_written_rows(
 BindingsChange = Callable[[dict[str, Any]], dict[str, Any]]
 
 
+@dataclass(frozen=True)
+class _Move:
+    rebind: Rebind
+    his: bool  # the source key's entry now names the player
+    how: str | None  # what the new key stores
+
+
+def _check_rebinds(
+    bound: Mapping[str, Mapping[str, Any]],
+    rebinds: Sequence[Rebind],
+    seen: Mapping[str, Binding],
+    hows: Mapping[str, str | None],
+    finals: Mapping[str, str],
+) -> tuple[list[_Move], list[str]]:
+    """The rebinds against the tab's current entries (pure): the moves to make, and the
+    keys that conflict (``move_row_bindings``' rule, which the arrange's last check
+    before sending shares)."""
+    conflicts: list[str] = []
+    moves: list[_Move] = []
+    for r in rebinds:
+        now = _binding(bound.get(r.old_key))
+        dest = bound.get(r.new_key)
+        confirmed = now == Binding(r.player_id, "confirmed")
+        if now != seen.get(r.old_key) and not confirmed:
+            conflicts.append(r.old_key)
+        if dest is not None and dest["player_id"] != r.player_id:
+            conflicts.append(r.new_key)
+        how = "confirmed" if confirmed else (r.how or hows.get(r.player_id))
+        moves.append(_Move(r, now is not None and now.player_id == r.player_id, how))
+    stores = {m.rebind.new_key: Binding(m.rebind.player_id, m.how) for m in moves}
+    for key, player_id in finals.items():
+        now = _binding(bound.get(key))
+        allowed = [seen.get(key), Binding(player_id, "confirmed")]
+        allowed += [stores[key]] if key in stores else []
+        if now not in allowed:
+            conflicts.append(key)
+    return moves, conflicts
+
+
+async def rebinds_hold(
+    repo: Repository,
+    tab: str,
+    rebinds: Sequence[Rebind],
+    seen: Mapping[str, Binding],
+    hows: Mapping[str, str | None],
+    binding: TabBinding | None,
+    finals: Mapping[str, str],
+) -> bool:
+    """Whether ``move_row_bindings`` would find no conflict now: the tab still has
+    ``binding`` and no row's entry changed under the plan. One read, nothing written."""
+    now = await load_bindings(repo)
+    if binding is None or now.binding(tab) != binding:
+        return False
+    return not _check_rebinds(now.rows.get(tab, {}), rebinds, seen, hows, finals)[1]
+
+
 async def move_row_bindings(
     repo: Repository,
     tab: str,
@@ -687,35 +750,19 @@ async def move_row_bindings(
             conflicts.extend(keys or [tab])
             return None
         bound = dict(entries.get(tab, {}))
-        moves: list[tuple[Rebind, bool, str | None]] = []  # (rebind, source is his, how)
-        for r in rebinds:
-            now = _binding(bound.get(r.old_key))
-            dest = bound.get(r.new_key)
-            confirmed = now == Binding(r.player_id, "confirmed")
-            if now != seen.get(r.old_key) and not confirmed:
-                conflicts.append(r.old_key)
-            if dest is not None and dest["player_id"] != r.player_id:
-                conflicts.append(r.new_key)
-            how = "confirmed" if confirmed else (r.how or hows.get(r.player_id))
-            moves.append((r, now is not None and now.player_id == r.player_id, how))
-        stores = {r.new_key: Binding(r.player_id, how) for r, _, how in moves}
-        for key, player_id in finals.items():
-            now = _binding(bound.get(key))
-            allowed = [seen.get(key), Binding(player_id, "confirmed")]
-            allowed += [stores[key]] if key in stores else []
-            if now not in allowed:
-                conflicts.append(key)
+        moves, found = _check_rebinds(bound, rebinds, seen, hows, finals)
+        conflicts.extend(found)
         if conflicts:
             return None
         if not rebinds and also is None:
             return None  # checked; nothing to write
-        for r, his, _ in moves:
-            if his:
-                del bound[r.old_key]
-        for r, _, how in moves:
-            dest = bound.get(r.new_key)
+        for m in moves:
+            if m.his:
+                del bound[m.rebind.old_key]
+        for m in moves:
+            dest = bound.get(m.rebind.new_key)
             if dest is None or dest.get("how") != "confirmed":
-                bound[r.new_key] = {"player_id": r.player_id, "how": how}
+                bound[m.rebind.new_key] = {"player_id": m.rebind.player_id, "how": m.how}
         entries[tab] = bound
         changed = {**doc, ROWS: entries}
         return changed if also is None else also(changed)
